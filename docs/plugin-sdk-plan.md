@@ -200,10 +200,10 @@ New service shapes come with B3.
 
 | Case | Result | Evidence |
 |---|---|---|
-| The host fails to load a plugin that is not marked `exclusive`, the plugin passes admission and its bridge loads. A mixed plugin can register memory without `kind: exclusive`, so it also takes this path | The upstream bridge serves its tools and declares no hooks. No tool call gets its guard | `eng/plugins/runtime.rs:521-529`, `crates/engine/assets/python_plugin_bridge.py:76-90` |
+| The host fails to load a plugin that is not marked `exclusive`, the plugin passes admission and its bridge loads. A mixed plugin can register memory without `kind: exclusive`, so it also takes this path | The upstream bridge serves its tools and declares no hooks. It serves no tool of a plugin with a guard | `eng/plugins/runtime.rs`, `crates/engine/assets/python_plugin_bridge.py` |
 | The same, for the plugin's own tools | The bridge calls `registry.dispatch`, which calls the handler with no `pre_tool_call` | `nous:tools/registry.py:1020-1043` |
-| Host and bridge both fail | One line on stderr. The turn continues with no guard | `eng/lib.rs:861-863` |
-| Provenance check fails (drift, revoked, unapproved dependencies) | The plugin does not start. One line on stderr | `eng/plugins/runtime.rs:351-360`, `:511-515` |
+| Host and bridge both fail | A warning in the chat, and one line on stderr. The turn continues with no guard | `eng/lib.rs` |
+| Provenance check fails (drift, revoked, unapproved dependencies) | The plugin does not start. A warning in the chat, and one line on stderr | `eng/plugins/runtime.rs` |
 | A shared worker fails its admission check | No connection and no message | `eng/plugins/runtime.rs:517-519`, `eng/mcp.rs:225-227` |
 | The plugin tools setting is off | No plugin connection, so no hook | `eng/lib.rs:854` |
 | A loaded guard fails during a call | The call is blocked | `eng/plugin_hooks.rs:65-68` |
@@ -237,7 +237,7 @@ Caution: a legacy guard plugin that runs through the bridge today will stop. Thi
 | Load an unchanged SDK plugin | B2b, C1 | not started | not started | B2a prototype in progress |
 | Tool, setup, cleanup, cancellation | C2 | not started | not started | open |
 | Guard (`tool.before_call`) | F1 | not started | not started | open |
-| Block when a required guard cannot run | C4 | not started | not started | open |
+| Block when a required guard cannot run | C4 | bridge refusal and chat warning | not started | open |
 | State, settings and secrets read | C3 | not started | not started | open |
 | Commands, prompt sections, context references | E | not started | not started | open |
 | Other hooks and middleware | F2, O, P | not started | not started | open |

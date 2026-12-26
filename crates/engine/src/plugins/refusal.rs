@@ -1,11 +1,38 @@
-//! The chat warning for a plugin the host refused because another Python built its packages. The
-//! plugin's tools and checks are off, so an attended chat is told once in each session.
+//! The chat warning for a plugin that is off: the install check stopped it, another Python built its packages, or
+//! neither the host nor an installed agent loaded it. Its tools and checks are off, so an attended chat is told once
+//! in each session.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
+
+/// Why a plugin is off.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Fault {
+    CheckFailed,
+    OldPackages,
+    NotLoaded,
+}
 
 pub(crate) struct RefusedPlugin {
-    pub(crate) id: String,
-    pub(crate) title: String,
+    id: String,
+    title: String,
+    fault: Fault,
+}
+
+impl RefusedPlugin {
+    pub(crate) fn new(plugin: &super::Installed, fault: Fault) -> Self {
+        Self { id: plugin.name.clone(), title: plugin.title.clone(), fault }
+    }
+}
+
+/// Whether the install check stops the enabled plugin `id` while no operation changes the installed packages.
+/// An install, an update or a removal can replace the files between the record and the check, which then fails
+/// for a healthy plugin. So the chat hears only of a failure that a check under the install lock finds too.
+pub(super) fn stays_stopped(root: &Path, id: &str) -> bool {
+    let Ok(_lock) = super::lock_plugin_startup(root) else { return false };
+    super::installed(root).is_ok_and(|entries| entries.iter().any(|plugin| {
+        plugin.name == id && plugin.enabled
+            && super::provenance_status(root, plugin).state != super::ProvenanceState::Trusted
+    }))
 }
 
 /// What one session has told its user.
@@ -80,18 +107,44 @@ fn shown_name(plugin: &RefusedPlugin) -> String {
 }
 
 fn warning(plugins: &[&RefusedPlugin]) -> Option<String> {
+    let texts: Vec<String> = [Fault::CheckFailed, Fault::OldPackages, Fault::NotLoaded].into_iter()
+        .filter_map(|fault| {
+            let same: Vec<_> = plugins.iter().copied().filter(|plugin| plugin.fault == fault).collect();
+            fault_warning(fault, &same)
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join(" "))
+}
+
+fn fault_warning(fault: Fault, plugins: &[&RefusedPlugin]) -> Option<String> {
     let names: Vec<String> = plugins.iter()
         .map(|plugin| format!("\"{}\"", shown_name(plugin)))
         .collect();
     let names = names.join(", ");
-    match plugins.len() {
-        0 => None,
-        1 => Some(format!(
+    match (plugins.len(), fault) {
+        (0, _) => None,
+        (1, Fault::CheckFailed) => Some(format!(
+            "The plugin {names} is off: it did not pass Mercury's install check. Its tools and its checks are off, \
+             and Mercury's own tools run without those checks. The Plugins page shows the reason."
+        )),
+        (_, Fault::CheckFailed) => Some(format!(
+            "These plugins are off: {names}. They did not pass Mercury's install check. Their tools and their \
+             checks are off, and Mercury's own tools run without those checks. The Plugins page shows the reasons."
+        )),
+        (1, Fault::NotLoaded) => Some(format!(
+            "The plugin {names} is off: it did not load. Its tools and its checks are off, and Mercury's own \
+             tools run without those checks. The Plugins page shows the reason."
+        )),
+        (_, Fault::NotLoaded) => Some(format!(
+            "These plugins are off: {names}. They did not load. Their tools and their checks are off, and \
+             Mercury's own tools run without those checks. The Plugins page shows the reasons."
+        )),
+        (1, Fault::OldPackages) => Some(format!(
             "The plugin {names} is off: its Python packages were built for another Python. Its tools and \
              its checks are off, and Mercury's own tools run without those checks. To install it again, \
              remove it on the Plugins page, then install it again."
         )),
-        _ => Some(format!(
+        (_, Fault::OldPackages) => Some(format!(
             "These plugins are off: {names}. Their Python packages were built for another Python. Their \
              tools and their checks are off, and Mercury's own tools run without those checks. To install \
              each one again, remove it on the Plugins page, then install it again."
@@ -106,7 +159,7 @@ mod tests {
     const CHAT: [bool; 4] = [false; 4];
 
     fn refused(id: &str, title: &str) -> RefusedPlugin {
-        RefusedPlugin { id: id.into(), title: title.into() }
+        RefusedPlugin { id: id.into(), title: title.into(), fault: Fault::OldPackages }
     }
 
     fn told(notices: &mut RefusalNotices, plugins: &[RefusedPlugin], unread: [bool; 4]) -> Option<String> {
@@ -170,6 +223,20 @@ mod tests {
         assert!(next.starts_with("The plugin \"other\" is off"), "{next}");
         let two = told(&mut RefusalNotices::default(), &both, CHAT).unwrap();
         assert!(two.starts_with("These plugins are off: \"Old\", \"other\"."), "{two}");
+    }
+
+    #[test]
+    fn a_warning_gives_each_plugin_its_own_fault() {
+        let broken = |id: &str| RefusedPlugin { fault: Fault::NotLoaded, ..refused(id, id) };
+        let one = told(&mut RefusalNotices::default(), &[broken("kit")], CHAT).unwrap();
+        assert_eq!(one, "The plugin \"kit\" is off: it did not load. Its tools and its checks are off, and Mercury's \
+            own tools run without those checks. The Plugins page shows the reason.");
+        let mixed = [broken("kit"), refused("old", "Old"), broken("two")];
+        let all = told(&mut RefusalNotices::default(), &mixed, CHAT).unwrap();
+        let (old, rest) = all.split_once(" These plugins").unwrap();
+        assert_eq!(Some(old.to_owned()), told(&mut RefusalNotices::default(), &mixed[1..2], CHAT));
+        assert_eq!(rest, " are off: \"kit\", \"two\". They did not load. Their tools and their checks are off, and \
+            Mercury's own tools run without those checks. The Plugins page shows the reasons.");
     }
 
     #[test]

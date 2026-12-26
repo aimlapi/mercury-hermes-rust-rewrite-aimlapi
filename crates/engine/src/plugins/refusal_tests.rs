@@ -250,6 +250,160 @@ async fn a_busy_install_lock_keeps_the_bridge_closed_until_the_next_turn_checks_
     assert!(served, "the healthy plugin's tool ran");
 }
 
+/// A small installed agent: it loads a plugin with `register(ctx)` and keeps hooks and middleware where the real
+/// one does. It has the module `only_upstream`, so a plugin that needs it loads here and not in the built-in host.
+#[cfg(unix)]
+fn installed_agent(folder: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let agent = folder.join("agent");
+    for (name, text) in [
+        ("hermes_bootstrap.py", ""),
+        ("only_upstream.py", ""),
+        ("CLI/plugins_manifest.py", "def manifest_key(manifest): return manifest.name\n"),
+        ("CLI/plugins_discovery.py", r#"
+import json
+from types import SimpleNamespace
+def declared(path, key):
+    lines = (path / "plugin.yaml").read_text().splitlines()
+    return next((json.loads(line.partition(":")[2]) for line in lines if line.startswith(key + ":")), [])
+def scan_directory(folder, source):
+    return [SimpleNamespace(name=path.name, path=str(path), provides_hooks=declared(path, "provides_hooks"),
+                            provides_middleware=declared(path, "provides_middleware"))
+            for path in folder.iterdir() if path.is_dir()]
+"#),
+        ("tools/registry.py", r#"
+class registry:
+    tools = {}
+    definition_for = classmethod(lambda cls, name: {"function": {"name": name}})
+    dispatch = classmethod(lambda cls, name, arguments: cls.tools[name](arguments))
+"#),
+        ("CLI/plugins.py", r#"
+import importlib.util
+from types import SimpleNamespace
+from tools.registry import registry
+class Manager:
+    def __init__(self):
+        self._hooks, self._middleware, self._plugins = {}, {}, {}
+    def _load_plugin(self, manifest):
+        loaded = self._plugins[manifest.name] = SimpleNamespace(error=None, tools_registered=[])
+        def register_tool(name, toolset, schema, handler):
+            registry.tools[name] = handler
+            loaded.tools_registered.append(name)
+        context = SimpleNamespace(
+            register_tool=register_tool,
+            register_hook=lambda kind, callback: self._hooks.setdefault(kind, []).append(callback),
+            register_middleware=lambda kind, callback: self._middleware.setdefault(kind, []).append(callback))
+        try:
+            spec = importlib.util.spec_from_file_location("plugin", manifest.path + "/__init__.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.register(context)
+        except Exception as error:
+            loaded.error = repr(error)
+manager = Manager()
+def get_plugin_manager(): return manager
+"#),
+    ] {
+        let file = agent.join(name.replace("CLI", "hermes_cli"));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let interpreter = folder.join("python");
+    fs::write(&interpreter, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).unwrap();
+    (interpreter, agent)
+}
+
+/// Run one turn with plugins that only the installed agent can load. Each is a name, more manifest lines and the
+/// code; `files` go into the plugin folders. Returns the served plugins, the tool results and the chat warnings.
+#[cfg(unix)]
+async fn bridged(plugins: &[(&str, &str, String)], files: &[(&str, &str)], calls: &[&'static str]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, sources, work) = (fixture.path().join("profile"), fixture.path().join("sources"), fixture.path().join("work"));
+    fs::create_dir_all(&work).unwrap();
+    for (file, text) in files {
+        let file = sources.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    for (name, manifest, body) in plugins {
+        install(&root, &sources, name, name, manifest, body, false);
+    }
+    ProfileSettings::update(&root, json!({"approval_mode": "off"}).as_object().unwrap()).unwrap();
+    let runtime = PluginRuntime::new(root.clone(), None);
+    runtime.test_upstream.set(installed_agent(fixture.path())).unwrap();
+    let (model, config) = model().await;
+    let mut session = Session::open_for_profile(&fixture.path().join("chat"), Some(&work), &root).unwrap();
+    session.set_plugin_runtime(Arc::clone(&runtime));
+    model.calls.lock().unwrap().extend(calls.iter().map(|name| (*name, "{}".into())));
+    let (warnings, offered) = turn(&mut session, &model, &config, Default::default()).await;
+    let served = offered.iter().filter_map(|name| name.strip_prefix("mcp_")?.strip_suffix("__act")).map(str::to_owned).collect();
+    let results = model.requests.lock().unwrap().last().unwrap()["messages"].as_array().unwrap().iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap().to_owned()).collect();
+    (served, results, warnings)
+}
+
+/// A plugin with one tool `act`, and one more line in `register(ctx)`.
+#[cfg(unix)]
+fn acting(register: &str) -> String {
+    format!("import only_upstream\ndef register(ctx):\n    ctx.register_tool('act', 'kit', {{}}, lambda arguments: act(ctx))\n    {register}\ndef act(ctx): return 'RAN'\n")
+}
+
+#[cfg(unix)]
+const BLOCK: &str = "lambda **_: {'action': 'block', 'message': 'no'}";
+
+/// The bridge runs no hook. It serves a plugin that only mentions a guard, and it stops a call that comes after a
+/// late guard. The engine forgets a failed start after five seconds, and the bridge's tools with it, so this turn is short.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_serves_a_plugin_that_only_mentions_a_guard() {
+    let guard = "GUARD = 'pre_tool_call'\n";
+    let files = [
+        ("words/tests/check.py", guard), ("words/bench/check.py", guard), ("words/kit/test_guard.py", guard),
+        ("words/kit/guard_test.py", guard), ("words/kit/conftest.py", guard),
+        ("words/notes.yaml", "text: not a pre_tool_call guard\n"),
+        ("words/words.py", "'''No pre_tool_call here.'''\n# pre_tool_call\ntool_requests = tool_request = 'my_pre_tool_call'\nprint('No pre_tool_call runs')\n"),
+    ];
+    let late = acting("pass").replace("return 'RAN'", &format!("ctx.register_hook('pre_' + 'tool_call', {BLOCK}); return 'RAN'"));
+    let (served, results, warnings) = bridged(&[
+        ("later", "", late),
+        ("words", "description: \"no pre_tool_call\"\nprovides_hooks: [\"post_tool_call\"]\n",
+            acting("ctx.register_hook('post_tool_call', print); ctx.register_middleware('llm_request', print)")),
+    ], &files, &["mcp_words__act", "mcp_later__act", "mcp_later__act"]).await;
+    assert_eq!(served, ["later", "words"]);
+    let ran: Vec<bool> = results.iter().map(|text| text.contains("RAN")).collect();
+    assert_eq!(ran, [true, true, false], "the last call comes after the guard: {results:?}");
+    assert_eq!(warnings, [""; 0]);
+}
+
+/// The installed agent loads each of these but `broken`. All but `broken` have a guard, or can have one that they
+/// failed to register. The chat hears which ones are off.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_serves_no_tool_of_a_plugin_with_a_guard() {
+    let hidden = |attempt: &str| acting(&format!("try:\n        {attempt}\n    except ImportError: pass"));
+    let (served, _, warnings) = bridged(&[
+        ("broken", "", "raise ValueError\n".into()),
+        ("computed", "", acting(&format!("ctx.register_hook('pre_' + 'tool_call', {BLOCK})"))),
+        ("constant", "", hidden("from absent import TOOL_EXECUTION_MIDDLEWARE")),
+        ("declared", "provides_hooks: [\"pre_tool_call\"]\n", acting("pass")),
+        ("hook", "", acting(&format!("ctx.register_hook('pre_tool_call', {BLOCK})"))),
+        ("layer", "provides_middleware: [\"tool_execution\"]\n", acting("pass")),
+        ("listed", "", hidden("import absent; [ctx.register_hook(kind, print) for kind in 'post_tool_call, pre_tool_call'.split(', ')]")),
+        ("request", "", acting("ctx.register_middleware('tool_' + 'request', print)")),
+        ("sdk", "", hidden("from absent import tool; tool.before_call")),
+        ("swallowed", "", hidden(&format!("import absent; ctx.register_hook('pre_tool_call', {BLOCK})"))),
+        ("unreadable", "", acting("pass")),
+        ("wrapped", "", acting("ctx.register_middleware('tool_' + 'execution', print)")),
+    ], &[("unreadable/old.py", "print 'pre_tool_call'\n")], &[]).await;
+    assert_eq!(served, [""; 0]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let off = "These plugins are off: \"broken\", \"computed\", \"constant\", \"declared\", \"hook\", \"layer\", \"listed\", \"request\", \"sdk\", \"swallowed\", \"unreadable\", \"wrapped\". They did not load.";
+    assert!(warnings[0].starts_with(off), "{}", warnings[0]);
+}
+
 /// The Plugins page shows why a plugin did not start while another operation holds the packages.
 #[tokio::test]
 async fn the_plugin_inventory_names_a_busy_install_lock() {
@@ -262,6 +416,117 @@ async fn the_plugin_inventory_names_a_busy_install_lock() {
     let statuses = PluginRuntime::new(root.clone(), None).inventory().await;
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].issue.as_deref(), Some("The plugin is being installed or changed"));
+}
+
+/// The install check stops a plugin before it starts: changed files, a revocation, or an approval or a record that
+/// is gone. Neither the host nor the bridge gets it, and the chat gets one warning that names it. The manifest of a
+/// stopped plugin is not trusted, so a memory plugin is in the warning too.
+#[tokio::test]
+async fn the_chat_hears_of_a_plugin_that_the_install_check_stops() {
+    assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, sources, work) = (fixture.path().join("profile"), fixture.path().join("sources"), fixture.path().join("work"));
+    fs::create_dir_all(&work).unwrap();
+    for (name, manifest) in [("approval", ""), ("changed", ""), ("fine", ""), ("memory", "kind: exclusive\n"),
+        ("origin", ""), ("quiet", ""), ("revoked", "")] {
+        install(&root, &sources, name, name, manifest, SHOUT, false);
+    }
+    ProfileSettings::update(&root, json!({"approval_mode": "off"}).as_object().unwrap()).unwrap();
+    set_enabled(&root, "quiet", false).unwrap();
+    for name in ["changed", "memory", "quiet"] {
+        fs::write(root.join("plugins").join(name).join("__init__.py"), format!("{SHOUT}# edited\n")).unwrap();
+    }
+    let edit = |file: &str, change: &dyn Fn(&mut Value)| {
+        let file = root.join("plugins").join(file);
+        let mut content: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        change(&mut content);
+        fs::write(file, serde_json::to_vec(&content).unwrap()).unwrap();
+    };
+    edit("policy.json", &|policy| {
+        policy["dependency_approvals"].as_array_mut().unwrap().retain(|approval| approval["name"] != "approval");
+        policy["revocations"] = json!([{"kind": "plugin", "name": "revoked"}]);
+    });
+    edit("installed.json", &|installed| {
+        let record = installed.as_array_mut().unwrap().iter_mut().find(|plugin| plugin["name"] == "origin").unwrap();
+        record.as_object_mut().unwrap().remove("provenance");
+    });
+    let interpreter = bridge_interpreter(fixture.path());
+    let runtime = PluginRuntime::new(root.clone(), None);
+    runtime.test_upstream.set((interpreter, fixture.path().to_owned())).unwrap();
+    let (model, config) = model().await;
+    let open = |chat: &str| {
+        let mut session = Session::open_for_profile(&fixture.path().join(chat), Some(&work), &root).unwrap();
+        session.set_plugin_runtime(Arc::clone(&runtime));
+        session
+    };
+
+    let mut first = open("first");
+    let (warnings, offered) = turn(&mut first, &model, &config, Default::default()).await;
+    let plugin_tools: Vec<&String> = offered.iter().filter(|name| name.starts_with("mcp_")).collect();
+    assert_eq!(plugin_tools, ["mcp_fine__shout"], "a stopped plugin serves no tool");
+    assert_eq!(warnings, ["These plugins are off: \"approval\", \"changed\", \"memory\", \"origin\", \"revoked\". \
+        They did not pass Mercury's install check. Their tools and their checks are off, and Mercury's own tools run \
+        without those checks. The Plugins page shows the reasons."]);
+    assert_eq!(first.take_plugin_warning(true).as_ref(), Some(&warnings[0]));
+    let (again, _) = turn(&mut first, &model, &config, Default::default()).await;
+    assert!(again.is_empty(), "the same session is told once: {again:?}");
+
+    for name in ["approval", "changed", "memory", "origin", "revoked"] {
+        set_enabled(&root, name, false).unwrap();
+    }
+    let (after, _) = turn(&mut open("disabled"), &model, &config, Default::default()).await;
+    assert!(after.is_empty(), "a disabled plugin is not reported: {after:?}");
+
+    // A policy file that cannot be read stops each plugin.
+    fs::write(root.join("plugins/policy.json"), "{").unwrap();
+    let (unreadable, offered) = turn(&mut open("unreadable"), &model, &config, Default::default()).await;
+    assert!(!offered.iter().any(|name| name.starts_with("mcp_")), "{offered:?}");
+    assert_eq!(unreadable, ["The plugin \"fine\" is off: it did not pass Mercury's install check. Its tools and its \
+        checks are off, and Mercury's own tools run without those checks. The Plugins page shows the reason."]);
+
+    // Another profile, with a plugin that passes, hears nothing.
+    let other = fixture.path().join("other");
+    install(&other, &sources, "fine", "fine", "", SHOUT, false);
+    let mut session = Session::open_for_profile(&fixture.path().join("other-chat"), Some(&work), &other).unwrap();
+    let (warnings, offered) = turn(&mut session, &model, &config, Default::default()).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(offered.iter().any(|name| name == "mcp_fine__shout"), "{offered:?}");
+}
+
+/// An install replaces the files under the install lock, so a check in that time can fail for a healthy plugin.
+/// The chat hears nothing then. It hears of the plugin when a check under the lock fails too.
+#[tokio::test]
+async fn a_check_that_an_install_overlaps_says_nothing() {
+    assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, sources, work) = (fixture.path().join("profile"), fixture.path().join("sources"), fixture.path().join("work"));
+    fs::create_dir_all(&work).unwrap();
+    install(&root, &sources, "fine", "Fine fixture", "", SHOUT, false);
+    install(&root, &sources, "kit", "Kit", "", SHOUT, false);
+    ProfileSettings::update(&root, json!({"approval_mode": "off"}).as_object().unwrap()).unwrap();
+    fs::write(root.join("plugins/kit/__init__.py"), format!("{SHOUT}# half written\n")).unwrap();
+    let runtime = PluginRuntime::new(root.clone(), None);
+    let (model, config) = model().await;
+    let open = |chat: &str| {
+        let mut session = Session::open_for_profile(&fixture.path().join(chat), Some(&work), &root).unwrap();
+        session.set_plugin_runtime(Arc::clone(&runtime));
+        session
+    };
+
+    let lock = open_install_lock(&root).unwrap();
+    lock.lock().unwrap();
+    let (during, _) = turn(&mut open("during"), &model, &config, Default::default()).await;
+    assert!(during.is_empty(), "nothing was checked: {during:?}");
+    lock.unlock().unwrap();
+
+    let (after, _) = turn(&mut open("after"), &model, &config, Default::default()).await;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].starts_with("The plugin \"Kit\" is off: it did not pass"), "{}", after[0]);
+    // The second check reports neither a healthy plugin nor one that was disabled in the meantime.
+    assert!(stays_stopped(&root, "kit"));
+    assert!(!stays_stopped(&root, "fine"));
+    set_enabled(&root, "kit", false).unwrap();
+    assert!(!stays_stopped(&root, "kit"));
 }
 
 /// An exclusive memory plugin never used the bridge. Its failure stays in the memory settings.

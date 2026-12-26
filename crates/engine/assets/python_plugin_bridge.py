@@ -6,8 +6,10 @@ isolation behave as in the Python agent) and the tools it registered are listed 
 through tools.registry. stdout carries the protocol; anything a plugin prints goes to stderr.
 """
 
+import ast
 import json
 import os
+import re
 import sys
 import sysconfig
 from pathlib import Path
@@ -27,6 +29,40 @@ def add_compatible_packages(directory):
             continue
         except (OSError, UnicodeError):
             return
+
+
+# The hook and the middleware that can stop a tool call. This bridge calls the tool without them.
+GUARDS = ("pre_tool_call", "tool_request", "tool_execution")
+# The same guards as the plugin SDK and the agent's constants name them.
+NAME = re.compile(rf"\b(?:{'|'.join(GUARDS)}|before_call|TOOL_(?:REQUEST|EXECUTION)_MIDDLEWARE)\b")
+TEST_FOLDERS = {"test", "tests", "bench"}
+TEST_FILE = re.compile(r"(?:test_.*|.*_test|conftest)\.py")
+
+
+def code_names(source):
+    """The strings, attributes and imports that a plugin can take a hook name from: no comment and no sentence."""
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return [source.decode("utf-8", "replace")]
+    texts = [node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    names = [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
+    names += [node.attr for node in nodes if isinstance(node, ast.Attribute)]
+    return names + [node.name for node in nodes if isinstance(node, ast.alias)]
+
+
+def names_guard(manifest, directory):
+    """Whether the plugin names a guard. It can fail to register one and hide that, so its tables are not enough."""
+    declared = [getattr(manifest, field, None) for field in ("provides_hooks", "provides_middleware")]
+    if NAME.search(json.dumps(declared, default=str)):
+        return True
+    for file in Path(directory).rglob("*.py"):
+        folders = file.relative_to(directory).parts[:-1]
+        if TEST_FOLDERS.intersection(folders) or TEST_FILE.fullmatch(file.name) or not file.is_file():
+            continue
+        if any(map(NAME.search, code_names(file.read_bytes()))):
+            return True
+    return False
 
 
 def main() -> int:
@@ -49,11 +85,23 @@ def main() -> int:
     if not manifests:
         print(f"No plugin.yaml in {plugin_dir}", file=sys.stderr)
         return 2
+    if names_guard(manifests[0], plugin_dir):
+        print("The plugin has a guard for tool calls, and this bridge cannot run it", file=sys.stderr)
+        return 4
     manager._load_plugin(manifests[0])
     loaded = manager._plugins.get(manifest_key(manifests[0]))
     if loaded is None or loaded.error:
         print(f"The plugin did not load: {getattr(loaded, 'error', 'unknown error')}", file=sys.stderr)
         return 3
+
+    def guarded():
+        """Whether a guard is registered now. A plugin can compute the name, or register it during a call."""
+        tables = manager._hooks, getattr(manager, "_middleware", {})
+        return any(table.get(kind) for table in tables for kind in GUARDS)
+
+    if guarded():
+        print("The plugin registered a guard for tool calls, and this bridge cannot run it", file=sys.stderr)
+        return 4
     names = list(loaded.tools_registered)
 
     def tool(name):
@@ -83,6 +131,9 @@ def main() -> int:
             name = params.get("name")
             if name not in names:
                 answer(request, error=f"Unknown tool: {name}")
+                continue
+            if guarded():
+                answer(request, error="The plugin registered a guard that cannot run here")
                 continue
             result = registry.dispatch(name, params.get("arguments") or {})
             text = result if isinstance(result, str) else json.dumps(result)
