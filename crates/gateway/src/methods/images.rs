@@ -365,7 +365,7 @@ impl Shared {
             .find(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .ok_or_else(|| RpcError::invalid("content_base64 required"))?;
-        let data = decode_image_base64(&raw)?;
+        let mut data = decode_image_base64(&raw)?;
         let filename = optional_string(params, "filename")?.unwrap_or("").to_owned();
         let ext_hint = optional_string(params, "ext")?
             .unwrap_or("")
@@ -383,13 +383,45 @@ impl Shared {
         } else {
             String::new()
         };
-        let ext = sniff_image_ext(&data, &hint_name);
+        let mut ext = sniff_image_ext(&data, &hint_name);
         if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             return Err(RpcError::invalid("unsupported image extension"));
         }
+        // Clients offer BMP, but admission stages only the types every
+        // provider accepts: transcode the pixels to PNG, refusing bytes
+        // that are not a readable BMP. Declarations still describe the
+        // uploaded BMP, not the transcoded snapshot.
+        let mut converted_bmp = false;
+        if ext == ".bmp" && data.starts_with(b"BM") {
+            let Some(png) = mercury_engine::transcode_bmp_to_png(&data) else {
+                return Err(RpcError::invalid("unsupported image: unreadable BMP"));
+            };
+            if let Some(declared_ext) = extension_of(&hint_name)
+                && extension_media(&declared_ext) != Some("image/bmp")
+            {
+                return Err(RpcError::invalid(
+                    "declared image type does not match the image content",
+                ));
+            }
+            if let Some(declared) = data_url_declared_media(&raw)
+                && declared != "image/bmp"
+            {
+                return Err(RpcError::invalid(
+                    "declared image type does not match the image content",
+                ));
+            }
+            data = png;
+            ext = ".png".into();
+            converted_bmp = true;
+        }
         let name = if !filename.trim().is_empty() {
-            sanitize_image_name(&filename)
-        } else if !ext_hint.is_empty() {
+            let clean = sanitize_image_name(&filename);
+            if converted_bmp && extension_of(&clean).as_deref() == Some(".bmp") {
+                format!("{}.png", &clean[..clean.len() - 4])
+            } else {
+                clean
+            }
+        } else if !ext_hint.is_empty() && !converted_bmp {
             format!("image{ext_hint}")
         } else {
             format!("image{ext}")
@@ -402,7 +434,8 @@ impl Shared {
         // Content-type honesty: a filename/`ext` hint that declares a
         // different image type than the magic bytes prove is refused,
         // never stored under a lying name.
-        if let Some(declared_ext) = extension_of(&hint_name)
+        if !converted_bmp
+            && let Some(declared_ext) = extension_of(&hint_name)
             && extension_media(&declared_ext) != Some(media)
         {
             return Err(RpcError::invalid(format!(
@@ -411,7 +444,8 @@ impl Shared {
         }
         // A data-URL wrapper's declared type must equal the magic-byte
         // type too, exactly like the OpenAI adapter checks.
-        if let Some(declared) = data_url_declared_media(&raw)
+        if !converted_bmp
+            && let Some(declared) = data_url_declared_media(&raw)
             && declared != media
         {
             return Err(RpcError::invalid(format!(

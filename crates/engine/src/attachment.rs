@@ -69,6 +69,91 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
+/// Decode an uncompressed 8/24/32-bit BMP and re-encode it as PNG, or `None` when the bytes are
+/// not a readable BMP. Clients offer BMP attachments, but admission and every provider take only
+/// the standard image types, so staging transcodes the pixels instead of refusing the file.
+pub fn transcode_bmp_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    const MAX_PIXELS: u64 = 8_000_000;
+    let u16_at = |at: usize| -> Option<u16> {
+        data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let i32_at = |at: usize| -> Option<i32> { u32_at(at).map(|value| value as i32) };
+    if data.get(..2) != Some(b"BM") {
+        return None;
+    }
+    let pixel_offset = u32_at(10)? as usize;
+    let dib_size = u32_at(14)? as usize;
+    if dib_size < 40 || 14usize.checked_add(dib_size)? > data.len() {
+        return None;
+    }
+    let width = i32_at(18)?;
+    let raw_height = i32_at(22)?;
+    let planes = u16_at(26)?;
+    let bpp = u16_at(28)?;
+    let compression = u32_at(30)?;
+    if width <= 0 || raw_height == 0 || planes != 1 || compression != 0 || !matches!(bpp, 8 | 24 | 32) {
+        return None;
+    }
+    let (width, height) = (width as u32, raw_height.unsigned_abs());
+    if u64::from(width).checked_mul(u64::from(height))? > MAX_PIXELS {
+        return None;
+    }
+    let palette_count = if bpp == 8 {
+        let used = u32_at(46)? as usize;
+        if used == 0 || used > 256 { 256 } else { used }
+    } else {
+        0
+    };
+    let palette_start = 14usize.checked_add(dib_size)?;
+    let pixels_start = palette_start.checked_add(palette_count.checked_mul(4)?)?;
+    if pixel_offset < pixels_start {
+        return None;
+    }
+    let row_bytes = (usize::try_from(width).ok()?.checked_mul(usize::from(bpp) / 8))?;
+    let stride = row_bytes.checked_add(3)? & !3;
+    let image_bytes = stride.checked_mul(usize::try_from(height).ok()?)?;
+    if pixel_offset.checked_add(image_bytes)? > data.len() {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(usize::try_from(u64::from(width) * u64::from(height) * 3).ok()?);
+    let top_down = raw_height < 0;
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        let start = pixel_offset + source_row as usize * stride;
+        for x in 0..width {
+            let (r, g, b) = match bpp {
+                24 => {
+                    let at = start + x as usize * 3;
+                    (data[at + 2], data[at + 1], data[at])
+                }
+                32 => {
+                    let at = start + x as usize * 4;
+                    (data[at + 2], data[at + 1], data[at])
+                }
+                _ => {
+                    let index = usize::from(data[start + x as usize]);
+                    if index >= palette_count {
+                        return None;
+                    }
+                    let at = palette_start + index * 4;
+                    (data[at + 2], data[at + 1], data[at])
+                }
+            };
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let picture = image::RgbImage::from_raw(width, height, rgb)?;
+    let mut output = Vec::new();
+    picture
+        .write_to(&mut std::io::Cursor::new(&mut output), image::ImageFormat::Png)
+        .ok()?;
+    Some(output)
+}
+
 fn tool_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
@@ -377,6 +462,40 @@ pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bmp_2x1_24() -> Vec<u8> {
+        // 2x1, 24-bit: a red pixel, then a blue one.
+        let mut data = b"BM".to_vec();
+        data.extend_from_slice(&62u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&54u32.to_le_bytes());
+        data.extend_from_slice(&40u32.to_le_bytes());
+        data.extend_from_slice(&2i32.to_le_bytes());
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&24u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(data.len(), 62);
+        data
+    }
+    #[test]
+    fn bmp_uploads_transcode_to_png_with_the_same_pixels() {
+        let png = transcode_bmp_to_png(&bmp_2x1_24()).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255]);
+        let mut broken = bmp_2x1_24();
+        broken.truncate(60);
+        assert!(transcode_bmp_to_png(&broken).is_none());
+        assert!(transcode_bmp_to_png(b"BMnot a bitmap").is_none());
+        assert!(transcode_bmp_to_png(b"PNG").is_none());
+    }
     #[test]
     fn snapshots_ignore_later_changes_and_reject_tampering() {
         let dir = tempfile::tempdir().unwrap();
