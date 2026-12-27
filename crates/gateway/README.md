@@ -646,6 +646,8 @@ claim.
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
+The optional `relay` feature adds a [separately enrolled Relay connector](../plugins/relay/README.md) for Telegram direct text. The experimental v1 connector has local fixture coverage only. Leave the feature off to keep the default registrations.
+
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
 [Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
@@ -976,6 +978,8 @@ mercury-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/pro
 
 Run `mercury-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
 
+Desktop shows the proposal source beside the file changes when Mercury has recorded it. A review can come from `/learn`, `/refine`, a profile import, an agent or a skill consolidation. Older proposals with no recorded source show the skill names alone. The source of a proposed edit can differ from the origin of the installed skill. Approving a refinement or a rollback preserves that original attribution.
+
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
@@ -1198,6 +1202,8 @@ After compression, use `session.transcript` with `archived_tools: true`, `offset
 On a Linux profile host, `display.status` reports whether the bot desktop is installed and running and who holds its input lease. The private profile client also receives the host display, PID, and socket when it is running. Profile-wide access is required.
 
 The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
+
+A build with the `computer-use` feature (off by default) links `mercury-computer-use-plugin` and registers its `computer_use` tool on interactive sessions: `capture`, `click`, `type` (printable ASCII) and `key` (a named key). The plugin owns the schema, arguments, capture/input encoding and the per-session driver cache; core owns approval, the screen socket and the lease. Every call is admitted under the lease epoch (`bot_desktop::lease::agent_epoch`), input is written only after the handshake while that epoch still holds (`send_input_observed`), and retirement stops the profile's screen only while the epoch still holds (`retire_screen`, under the start and lease locks). An unused session is retired at the profile's `bot_desktop.idle_stop_minutes` window (default 30; 0, negative, infinite or NaN means never), when the session's final viewer closes through `session.close` or a closing `session.detach` (viewer events are scoped by profile and session), or once an in-flight call settles; resuming a session cancels a pending stop. The feature is opt-in: `cargo check -p mercury-gateway-core --lib --no-default-features` builds without the plugin and without the tool. [Plugin](../plugins/computer-use/src/lib.rs) · [Core plugin tools](../engine/src/plugin_tools.rs)
 
 A build with the `warlock` feature adds the Warlock capability inventory and `/warlock help` for the bundled manual. Each profile can select the matching stdio server through its Warlock configuration. [Warlock profile configuration](../../docs/warlock.md)
 

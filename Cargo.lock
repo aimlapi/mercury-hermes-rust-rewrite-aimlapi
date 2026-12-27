@@ -5636,6 +5636,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-computer-use-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "mercury-engine",
+ "mutants",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+]
+
+[[package]]
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
@@ -5758,6 +5771,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "directories",
+ "dom_query",
  "eventsource-stream",
  "fancy-regex 0.16.2",
  "flate2",
@@ -5805,6 +5819,7 @@ dependencies = [
  "mercury-a2a-plugin",
  "mercury-acp-plugin",
  "mercury-codex-runtime-plugin",
+ "mercury-computer-use-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",
@@ -5817,6 +5832,7 @@ dependencies = [
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
+ "mercury-relay-plugin",
  "mercury-reliquary-plugin",
  "mercury-signal-plugin",
  "mercury-slack-plugin",
@@ -6031,6 +6047,26 @@ dependencies = [
  "pyo3-build-config",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mercury-relay-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mercury-gateway-core",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

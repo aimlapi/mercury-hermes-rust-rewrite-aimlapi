@@ -91,7 +91,9 @@ Sign in to Nous Portal and open **Settings → Billing** to read the balance, sp
 
 If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
-The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
+Under **Settings → Providers → Accounts**, turn off **Show Portal billing and free-tier offers** to hide this page, `/subscription`, `/topup`, the one-time offer and the sidebar sign-in prompt for this profile. Mercury stops requesting balances and **Usage** opens model settings. You can still sign in under **Accounts**, set up providers and chat.
+
+Desktop includes the `portal-billing` feature by default. Builds without it omit the switch and behave like a profile with billing turned off.
 
 ## Find your chats
 
@@ -188,6 +190,8 @@ If a file has both staged and unstaged edits, open **Review**, select the file, 
 ## Check a messaging connection
 
 Open **Connections → Messaging**. **Catalog package only** marks Feishu/Lark, Weixin and QQ Bot. **Unsupported Labs integration** marks DingTalk, WeCom and Yuanbao. These entries show migration guidance and have no credential form or Enable action. If you used one in a previous profile, [review the connection before switching](local-runtime.md#review-imported-messaging-settings).
+
+Select Feishu/Lark, Weixin or QQ Bot to check the package in this profile. The result distinguishes a missing package from an installed package that is disabled or needs review. Even an enabled package leaves messaging inactive. After making changes in **Capabilities › Plugins**, choose **Check package again**. The check reads local files without installing anything or contacting the service.
 
 ## Find webhook subscriptions
 
