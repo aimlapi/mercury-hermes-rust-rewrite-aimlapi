@@ -42,7 +42,20 @@ fn fake_cli() {
             save();
         }
         "fail" => {
-            eprintln!("the CLI refused");
+            println!("the CLI refused");
+            std::process::exit(3)
+        }
+        "fail-said" => {
+            println!("Login failed: the server said no.");
+            std::process::exit(3)
+        }
+        "fail-url" => {
+            println!("Open https://claude.ai/oauth/authorize?state=ABCD to sign in");
+            println!("Login failed: the server said no.");
+            std::process::exit(3)
+        }
+        "fail-secret" => {
+            println!("token sk-abcdefghijklmnopqrstuvwxyz123456");
             std::process::exit(3)
         }
         "confirm" => {
@@ -170,11 +183,67 @@ async fn an_empty_code_is_refused_before_it_reaches_the_cli() {
 }
 
 #[tokio::test]
-async fn a_cli_that_stops_reports_its_exit_code() {
+async fn a_cli_that_stops_reports_its_own_last_line() {
     let root = tempfile::tempdir().unwrap();
-    mode(root.path(), "fail");
+    mode(root.path(), "fail-said");
     let mut sign_in = start(root.path()).await;
-    assert_eq!(outcome(&mut sign_in).await, Outcome::Failed(Some(3)));
+    assert_eq!(
+        outcome(&mut sign_in).await,
+        Outcome::Failed { code: Some(3), message: Some("Login failed: the server said no.".into()) }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_cli_without_output_keeps_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let quiet = Login {
+        program: "/bin/sh",
+        args: &["-c", "exit 3"],
+        ..login()
+    };
+    let mut sign_in = SignIn::start_spec(root.path(), PROVIDER, quiet).await.expect("the quiet CLI starts");
+    assert_eq!(outcome(&mut sign_in).await, Outcome::Failed { code: Some(3), message: None });
+}
+
+#[tokio::test]
+async fn a_failed_cli_never_offers_its_sign_in_page() {
+    let root = tempfile::tempdir().unwrap();
+    mode(root.path(), "fail-url");
+    let mut sign_in = start(root.path()).await;
+    let status = sign_in.child.wait().await;
+    sign_in.exit = Some(status);
+    assert_eq!(
+        next(&mut sign_in).await,
+        Step::Exited(Outcome::Failed { code: Some(3), message: Some("Login failed: the server said no.".into()) }),
+        "the failed CLI's page stays hidden even after its exit was seen"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_helper_holding_a_failed_clis_output_open_does_not_hold_up_the_outcome() {
+    let root = tempfile::tempdir().unwrap();
+    let lingering = Login {
+        program: "/bin/sh",
+        args: &["-c", "echo 'Login failed: the server said no.'; (read x <&0) & exit 3"],
+        ..login()
+    };
+    let mut sign_in = SignIn::start_spec(root.path(), PROVIDER, lingering).await.expect("the lingering CLI starts");
+    let started = std::time::Instant::now();
+    let result = outcome(&mut sign_in).await;
+    assert_eq!(result, Outcome::Failed { code: Some(3), message: Some("Login failed: the server said no.".into()) });
+    assert!(started.elapsed() < Duration::from_secs(5), "the wait for the reader is bounded");
+    drop(sign_in);
+}
+
+#[tokio::test]
+async fn a_failed_clis_last_line_is_redacted() {
+    let root = tempfile::tempdir().unwrap();
+    mode(root.path(), "fail-secret");
+    let mut sign_in = start(root.path()).await;
+    let Outcome::Failed { message: Some(message), .. } = outcome(&mut sign_in).await else { panic!("failed with a message") };
+    assert!(message.contains("[REDACTED]") && !message.contains("abcdefghijklmnopqrstuvwxyz123456"), "{message}");
 }
 
 #[tokio::test]
@@ -297,7 +366,9 @@ async fn a_long_cli_line_cannot_supply_a_partial_link_or_hide_the_next_one() {
     let line = |n: usize| format!("{}{page}"," ".repeat(n - page.len()));
     let text = format!("{}\n{}\n{}\n{page}?state=next\n", line(8191), line(8192), line(16400));
     let (tx, rx) = async_channel::unbounded();
-    read_pages(text.as_bytes(), tx).await;
+    let (done, _finished) = async_channel::unbounded();
+    let last_line = Arc::new(Mutex::new(String::new()));
+    read_pages(text.as_bytes(), tx, last_line, done).await;
     let pages: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(|p| p.url)).collect();
     assert_eq!(pages, [page, &format!("{page}?state=next")]);
 }
