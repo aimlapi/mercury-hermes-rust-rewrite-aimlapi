@@ -1,5 +1,5 @@
 //! Private stdio transport for an embedded Python plugin.
-use crate::{inference::ProviderRoute, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
+use crate::{inference::ProviderRoute, mcp::Stdio, plugin_inference, plugins::{Fault, PluginAdmission, RefusedPlugin}};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
@@ -63,6 +63,8 @@ pub(crate) fn update_route(route: ProviderRoute) {
 pub(crate) struct Worker {
     requests: mpsc::Sender<Request>,
     stop: CancellationToken,
+    /// Set when the process ends and nobody asked for it.
+    lost: CancellationToken,
     exited: watch::Receiver<Option<std::result::Result<(), String>>>,
     admission: Option<WorkerAdmission>,
 }
@@ -161,10 +163,19 @@ impl Worker {
         let (requests, inbox) = mpsc::channel(MAX_REQUESTS);
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
+        let lost = CancellationToken::new();
+        let ended = lost.clone();
         let (exit, exited) = watch::channel(None);
         let exchange_admission = admission.clone();
+        let retired = admission.as_ref().map(|admission| admission.retired.clone());
         tokio::spawn(async move {
+            // A caller that got no reply waits for this, also when the exchange panics.
+            let _stopped = cancelled.clone().drop_guard();
             let _ = exchange(input, output, inbox, root, config, &cancelled, exchange_admission).await;
+            if !cancelled.is_cancelled() && !retired.is_some_and(|retired| retired.is_cancelled()) {
+                ended.cancel();
+            }
+            cancelled.cancel();
             let exit_result = match child.try_wait() {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => match child.kill().await {
@@ -177,15 +188,25 @@ impl Worker {
                 },
                 Err(error) => Err(error).context("Could not inspect embedded Python host exit"),
             };
-            cancelled.cancel();
             let result = exit_result.map_err(|error| format!("{error:#}"));
             let _ = exit.send(Some(result));
         });
-        Ok(Self { requests, stop, exited, admission })
+        Ok(Self { requests, stop, lost, exited, admission })
     }
 
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_cancelled() && !self.requests.is_closed()
+    }
+
+    /// Whether the process ended by itself: it exited, or it hung or broke the protocol and was killed. A worker that
+    /// Mercury stopped, or whose plugin was retired, is not lost. After a request without a reply, the answer is final.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.is_cancelled()
+    }
+
+    /// The plugin of this worker, for the chat warning.
+    pub(crate) fn stopped_plugin(&self) -> Option<RefusedPlugin> {
+        self.admission.as_ref().map(|admission| admission.plugin.refused(Fault::Stopped))
     }
 
     pub(crate) fn stop(&self) {
@@ -230,8 +251,15 @@ impl Worker {
             unloading,
         };
         // The exchange bounds the running callback and drops every reply when it stops.
-        self.requests.send(request).await.map_err(|_| anyhow::anyhow!("Python host exited"))?;
-        response.await.context("Python host exited before replying")?
+        let answer = match self.requests.send(request).await {
+            Ok(()) => response.await.context("Python host exited before replying"),
+            Err(_) => Err(anyhow::anyhow!("Python host exited")),
+        };
+        if answer.is_err() {
+            // The exchange drops the replies a moment before it is known why it ended.
+            self.stop.cancelled().await;
+        }
+        answer?
     }
 }
 
@@ -486,7 +514,7 @@ mod tests {
         let (mut plugin_output, engine_output) = tokio::io::duplex(65536);
         let (requests,inbox) = mpsc::channel(MAX_REQUESTS);
         let (exit,exited) = watch::channel(None);
-        let worker = Worker { requests, stop:CancellationToken::new(), exited, admission: None };
+        let worker = Worker { requests, stop:CancellationToken::new(), lost:CancellationToken::new(), exited, admission: None };
         let stop = worker.stop.clone();
         let directory = home.path().to_owned();
         let default = config("profile-default");
@@ -634,6 +662,36 @@ mod tests {
 
         worker.stop_and_wait().await.unwrap();
         probe.try_lock_exclusive().unwrap();
+    }
+
+    /// A process that Mercury kills after a hang takes the same way as the one here that breaks the protocol.
+    /// Many callers wait on more than one thread: none of them must see its error before the reason is known.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_process_that_nobody_stopped_is_lost() {
+        let home = tempfile::tempdir().unwrap();
+        let start = |script: &str| Worker::start(Stdio {
+            command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
+            cwd: home.path().to_owned(), inherit: crate::environment::Inherit::Plugin,
+        }, home.path().to_owned(), None, None).unwrap();
+        for ends in ["read -r _; sleep 0.3", "read -r _; sleep 0.3; head -c 3000000 /dev/zero; exec sleep 60"] {
+            let worker = start(ends);
+            assert!(!worker.is_lost());
+            let callers: Vec<_> = (0..MAX_REQUESTS).map(|_| {
+                let worker = worker.clone();
+                tokio::spawn(async move { (worker.request("hooks/run", json!({})).await.is_err(), worker.is_lost()) })
+            }).collect();
+            for caller in callers {
+                assert_eq!(caller.await.unwrap(), (true, true), "{ends}");
+            }
+            assert!(worker.request("hooks/run", json!({})).await.is_err(), "a later request");
+        }
+        let answers = start(r#"read -r _; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}'; exec sleep 60"#);
+        assert_eq!(answers.request("hooks/run", json!({})).await.unwrap_err().to_string(), "no");
+        assert!(!answers.is_lost(), "a live process that answers with an error");
+        let (waiting, stopped) = tokio::join!(answers.request("hooks/run", json!({})), answers.stop_and_wait());
+        assert!(waiting.is_err() && stopped.is_ok());
+        assert!(!answers.is_lost(), "Mercury stopped it");
     }
 
     #[test]

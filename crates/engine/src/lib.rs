@@ -1359,7 +1359,7 @@ impl Session {
                 if allow_tools
                     && let Some(batch) = mcp_batch::Batch::select(remaining, &snapshot, &live, &mcp, &self.profile_root)
                 {
-                    let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
+                    let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events, &mut self.refusal_notices).await?;
                     let count = std::num::NonZeroUsize::new(results.len())
                         .context("MCP batch returned no results")?;
                     for (call, (approved, value)) in remaining.iter().zip(results) {
@@ -1456,7 +1456,7 @@ impl Session {
                         .and_then(|args| args["name"].as_str().map(|name| scope.contains(name))).unwrap_or(false)
                 {
                     (false, json!({"error":"This skill is unavailable for the channel"}).to_string())
-                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call, plugin_request.as_mut()).await {
+                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call, plugin_request.as_mut(), &mut self.refusal_notices, |text| warn(events, text)).await {
                     (false, json!({"error": message}).to_string())
                 } else if owner.is_some_and(|owner| owner == "native-warlock") {
                     #[cfg(feature = "warlock")]
@@ -1651,6 +1651,13 @@ struct ToolContract<'a> {
     native_enrolled: bool,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+}
+
+/// A chat that is closed gets no warning, and the turn ends on its own then.
+fn warn(events: &Sender<Event>, text: String) {
+    if let Err(error) = events.try_send(Event::Warning(text)) {
+        eprintln!("the chat did not get a warning: {error}");
+    }
 }
 
 fn unavailable_tool() -> Value {

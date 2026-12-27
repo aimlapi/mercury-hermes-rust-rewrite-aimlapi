@@ -3,12 +3,14 @@
 //! - `pre_tool_call(tool_name, args, tool_call_id)`: `{"action": "block", "message"}` (or the
 //!   `{"decision": "block", "reason"}` shape) stops the call. An embedded plugin may also
 //!   require a fresh approval for its own tool with `{"action": "approve", "message": ...}`.
-//!   A hook server that fails blocks the call.
+//!   A hook server that fails blocks the call. When the process of an embedded plugin stopped, it blocks one call:
+//!   the plugin is then off for the rest of the turn, and the chat hears of it.
 //! - `transform_tool_result(tool_name, args, result, tool_call_id)`: the first string returned
 //!   replaces the result.
 //! - `post_tool_call(tool_name, args, result, tool_call_id)`: observer; returns are ignored.
 use crate::history::ToolCall;
 use crate::mcp::Mcp;
+use crate::plugins::RefusalNotices;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
@@ -49,9 +51,10 @@ fn kwargs(call: &ToolCall, result: Option<&Value>) -> Value {
     kwargs
 }
 
-/// The block message, if a plugin blocks this call.
+/// The block message, if a plugin blocks this call. `warn` gets the text for the chat when a plugin's process stopped.
 pub(crate) async fn pre_tool_call(
     servers: &mut [Mcp], call: &ToolCall, mut request: Option<&mut ToolRequest>,
+    notices: &mut RefusalNotices, warn: impl Fn(String),
 ) -> Option<String> {
     for server in servers.iter_mut().filter(|s| s.has_hook("pre_tool_call")) {
         let Ok(_effect) = crate::hosted_effects::enter() else {
@@ -62,8 +65,21 @@ pub(crate) async fn pre_tool_call(
         if let Some(request) = request.as_ref().filter(|_| own_tool) {
             params["task_id"] = json!(request.id);
         }
-        let results = match server.hook("pre_tool_call", params).await {
+        // The process can have stopped in another chat, which can have started a new one for itself since.
+        let answer = if server.plugin_stopped() {
+            Err(anyhow::anyhow!("The process of the plugin stopped"))
+        } else {
+            server.hook("pre_tool_call", params).await
+        };
+        let results = match answer {
             Ok(results) => results,
+            Err(_) if server.plugin_stopped() => {
+                if let Some(text) = server.turn_off().and_then(|plugin| notices.stopped(&plugin)) {
+                    warn(text);
+                }
+                return Some("The process of a plugin stopped before it could check this call, so the call was blocked. \
+                    The plugin's tools and checks are off for the rest of this turn.".into());
+            }
             Err(e) => return Some(format!("A plugin's pre_tool_call hook failed, so the call was blocked: {e:#}")),
         };
         for result in results {

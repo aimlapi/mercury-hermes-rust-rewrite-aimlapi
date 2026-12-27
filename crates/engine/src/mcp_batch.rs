@@ -1,7 +1,7 @@
 //! Approve tools in model order and overlap only the HTTP calls to one eligible session.
 use super::{
     Event, PromptSnapshot, ToolCall, denial_result, hosted_effects, plugin_hooks, request_approval,
-    settings::ProfileSettings, unavailable_tool,
+    plugins::RefusalNotices, settings::ProfileSettings, unavailable_tool, warn,
 };
 use crate::mcp::Mcp;
 use anyhow::Result;
@@ -63,6 +63,7 @@ impl<'a> Batch<'a> {
         settings: &ProfileSettings,
         profile: &Path,
         events: &Sender<Event>,
+        notices: &mut RefusalNotices,
     ) -> Result<Vec<(bool, Value)>> {
         let mut approved = Vec::new();
         let mut results = vec![(false, unavailable_tool()); self.calls.len()];
@@ -73,7 +74,7 @@ impl<'a> Batch<'a> {
             }) {
                 continue;
             }
-            if let Some(message) = plugin_hooks::pre_tool_call(servers, call, None).await {
+            if let Some(message) = plugin_hooks::pre_tool_call(servers, call, None, notices, |text| warn(events, text)).await {
                 results[index].1 = json!({"error":message});
                 continue;
             }
@@ -244,7 +245,7 @@ mod tests {
             let (events, messages) = async_channel::unbounded();
             let results = tokio::time::timeout(
                 Duration::from_secs(4),
-                batch.run(&mut self.servers, &settings, self.profile.path(), &events),
+                batch.run(&mut self.servers, &settings, self.profile.path(), &events, &mut Default::default()),
             )
             .await
             .expect("no approval should be requested")

@@ -1,6 +1,6 @@
 //! The chat warning for a plugin that is off: the install check stopped it, another Python built its packages, or
 //! neither the host nor an installed agent loaded it. Its tools and checks are off, so an attended chat is told once
-//! in each session.
+//! in each session. A plugin whose process stops in a turn is off for that turn, and the chat is told each time.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -10,6 +10,8 @@ pub(crate) enum Fault {
     CheckFailed,
     OldPackages,
     NotLoaded,
+    /// The process ended in this turn. The next message starts the plugin again.
+    Stopped,
 }
 
 pub(crate) struct RefusedPlugin {
@@ -44,6 +46,8 @@ pub(crate) struct RefusalNotices {
     replied: BTreeSet<String>,
     /// The warning for the reply of the last turn, with the plugins that it names.
     reply: Option<(Vec<String>, String)>,
+    /// Nobody is chatting in this turn.
+    unread: bool,
 }
 
 impl RefusalNotices {
@@ -52,6 +56,7 @@ impl RefusalNotices {
     /// the chat took the warning.
     pub(crate) fn warn(&mut self, refused: &[RefusedPlugin], unread: [bool; 4], send: impl FnOnce(&str) -> bool) {
         let unread = unread.contains(&true);
+        self.unread = unread;
         let not_in = |seen: &BTreeSet<String>| -> Vec<&RefusedPlugin> {
             refused.iter().filter(|plugin| !unread && !seen.contains(&plugin.id)).collect()
         };
@@ -65,6 +70,18 @@ impl RefusalNotices {
         {
             self.pending.clear();
         }
+    }
+
+    /// The warning for a plugin whose process stopped in this turn, unless nobody reads the turn. The reply of the
+    /// turn carries it too.
+    pub(crate) fn stopped(&mut self, plugin: &RefusedPlugin) -> Option<String> {
+        let text = fault_warning(plugin.fault, &[plugin]).filter(|_| !self.unread)?;
+        let (_, reply) = self.reply.get_or_insert_default();
+        if !reply.is_empty() {
+            reply.push(' ');
+        }
+        reply.push_str(&text);
+        Some(text)
     }
 
     /// Only a completed turn counts: a reply that failed or was stopped may not have arrived.
@@ -149,6 +166,11 @@ fn fault_warning(fault: Fault, plugins: &[&RefusedPlugin]) -> Option<String> {
              tools and their checks are off, and Mercury's own tools run without those checks. To install \
              each one again, remove it on the Plugins page, then install it again."
         )),
+        (_, Fault::Stopped) => Some(format!(
+            "The process of the plugin {names} stopped. The call that it had to check did not run. Its tools and its \
+             checks are off for this turn, and Mercury's own tools run without those checks. The plugin starts again \
+             with your next message."
+        )),
     }
 }
 
@@ -211,6 +233,30 @@ mod tests {
         notices.settle(true);
         told(&mut notices, &[], CHAT);
         assert_eq!(notices.take(true), None);
+    }
+
+    #[test]
+    fn a_plugin_that_stops_is_told_in_each_turn_that_somebody_reads() {
+        let kit = RefusedPlugin { fault: Fault::Stopped, ..refused("kit", "Kit") };
+        let mut notices = RefusalNotices::default();
+        for _ in 0..2 {
+            assert_eq!(told(&mut notices, &[], CHAT), None);
+            let text = notices.stopped(&kit).unwrap();
+            assert!(text.starts_with("The process of the plugin \"Kit\" stopped."), "{text}");
+            assert_eq!(notices.take(true), Some(text));
+            notices.settle(true);
+        }
+        // The reply has the other warning too, and only the refused plugin counts as told by it.
+        let old = told(&mut notices, &[refused("old", "Old")], CHAT).unwrap();
+        let text = notices.stopped(&kit).unwrap();
+        assert_eq!(notices.take(true), Some(format!("{old} {text}")));
+        assert_eq!(notices.replied, ["old".to_owned()].into());
+        for flag in 0..4 {
+            let mut unread = CHAT;
+            unread[flag] = true;
+            told(&mut notices, &[], unread);
+            assert_eq!((notices.stopped(&kit), notices.take(true)), (None, None), "{unread:?}");
+        }
     }
 
     #[test]

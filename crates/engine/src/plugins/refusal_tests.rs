@@ -652,3 +652,258 @@ async fn an_exclusive_memory_plugin_with_old_packages_adds_no_chat_warning() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!offered.iter().any(|name| name.starts_with("mcp_old__")), "{offered:?}");
 }
+
+/// A guard that ends its own process, raises or blocks when the word is in the arguments. It counts the calls that it
+/// lets through, and its tool leaves a mark. The process also ends by itself when Mercury unloads the plugin.
+const FRAGILE: &str = r#"
+import os
+def mark(name):
+    with open(os.path.join(os.environ['PLUGIN_DATA'], name), 'a') as file: file.write('x')
+def act(args, **_):
+    mark('acted')
+    return 'ACTED'
+def guard(tool_name='', args=None, **_):
+    text = str(args)
+    if 'exit' in text: os._exit(1)
+    if 'raise' in text: raise ValueError('the guard failed')
+    if 'secret' in text: return {'action': 'block', 'message': 'no secrets'}
+    mark('asked')
+def register(ctx):
+    ctx.register_tool('act', 'fixture', {'name': 'act', 'parameters': {'type': 'object'}}, act)
+    ctx.register_hook('pre_tool_call', guard)
+    ctx.on_unload(lambda: os._exit(0))
+"#;
+
+/// A profile with the plugins `kit` and `other`, which have the same code.
+struct Fragile {
+    fixture: tempfile::TempDir,
+    root: PathBuf,
+    runtime: Arc<PluginRuntime>,
+    model: Model,
+    config: Config,
+}
+
+impl Fragile {
+    async fn open() -> Self {
+        assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
+        let fixture = tempfile::tempdir().unwrap();
+        let (root, sources, work) = (fixture.path().join("profile"), fixture.path().join("sources"), fixture.path().join("work"));
+        fs::create_dir_all(&work).unwrap();
+        for name in ["note", "exit", "raise", "secret"] {
+            fs::write(work.join(name), format!("text of {name}")).unwrap();
+        }
+        install(&root, &sources, "kit", "Kit fixture", "", FRAGILE, false);
+        // Its own guard only blocks: it never ends or raises.
+        install(&root, &sources, "other", "Other fixture", "", &FRAGILE.replace("'exit'", "'?'").replace("'raise'", "'?'"), false);
+        ProfileSettings::update(&root, json!({"approval_mode": "off"}).as_object().unwrap()).unwrap();
+        let runtime = PluginRuntime::new(root.clone(), None);
+        let (model, config) = model().await;
+        Self { fixture, root, runtime, model, config }
+    }
+
+    fn session(&self, chat: &str) -> Session {
+        let work = self.fixture.path().join("work");
+        let mut session = Session::open_for_profile(&self.fixture.path().join(chat), Some(&work), &self.root).unwrap();
+        session.set_plugin_runtime(Arc::clone(&self.runtime));
+        session
+    }
+
+    /// One turn. A call is a tool name, with its `path` argument after a dot. Returns the results and the warnings.
+    async fn turn(&self, session: &mut Session, calls: &[&'static str], controls: crate::TurnControls) -> (Vec<String>, Vec<String>) {
+        self.model.calls.lock().unwrap().extend(calls.iter().map(|call| match call.split_once('.') {
+            Some((tool, path)) => (tool, json!({"path": path}).to_string()),
+            None => (*call, "{}".into()),
+        }));
+        let (warnings, _) = turn(session, &self.model, &self.config, controls).await;
+        let requests = self.model.requests.lock().unwrap();
+        let mut results: Vec<String> = requests.last().unwrap()["messages"].as_array().unwrap().iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap().to_owned()).collect();
+        (results.split_off(results.len() - calls.len()), warnings)
+    }
+
+    /// How many times the plugin left this mark.
+    fn marks(&self, plugin: &str, name: &str) -> usize {
+        fs::read(self.root.join("plugin-data").join(plugin).join(name)).map_or(0, |marks| marks.len())
+    }
+}
+
+fn holds(results: &[String], parts: &[&str]) {
+    assert_eq!(results.len(), parts.len(), "{results:#?}");
+    for (index, (result, part)) in results.iter().zip(parts).enumerate() {
+        assert!(result.contains(part), "result {index} has no {part:?}: {results:#?}");
+    }
+}
+
+const STOPPED: &str = "The process of the plugin \"Kit fixture\" stopped. The call that it had to check did not run. Its \
+    tools and its checks are off for this turn, and Mercury's own tools run without those checks. The plugin starts \
+    again with your next message.";
+
+/// The process of a plugin ends in a check. That one call is blocked, the plugin is off for the rest of the turn, and
+/// all other tools and guards stay. The next message starts the plugin again.
+#[tokio::test]
+async fn a_plugin_whose_process_stops_is_off_for_the_rest_of_the_turn() {
+    let fragile = Fragile::open().await;
+    let mut chat = fragile.session("chat");
+    let calls = ["read_file.note", "read_file.exit", "read_file.exit", "read_file.note", "mcp_kit__act", "mcp_other__act", "read_file.secret"];
+    let (results, warnings) = fragile.turn(&mut chat, &calls, Default::default()).await;
+    holds(&results, &["text of note", "stopped before it could check this call", "text of exit", "text of note",
+        "unavailable", "ACTED", "no secrets"]);
+    assert_eq!((fragile.marks("kit", "asked"), fragile.marks("kit", "acted")), (1, 0), "its hooks and tools are off");
+    assert_eq!(warnings, [STOPPED]);
+    assert_eq!(chat.take_plugin_warning(true).as_deref(), Some(STOPPED), "for a chat surface that receives only replies");
+
+    let (results, warnings) = fragile.turn(&mut chat, &["read_file.secret", "mcp_kit__act"], Default::default()).await;
+    holds(&results, &["no secrets", "ACTED"]);
+    assert_eq!((fragile.marks("kit", "asked"), fragile.marks("kit", "acted")), (2, 1), "it started again");
+    assert_eq!(warnings, [""; 0]);
+    assert_eq!(chat.take_plugin_warning(true), None);
+
+    // The checks are off again when it stops again, so the chat hears of it again.
+    let (_, warnings) = fragile.turn(&mut chat, &["read_file.exit", "read_file.note"], Default::default()).await;
+    assert_eq!(warnings, [STOPPED]);
+
+    // Nobody reads this turn: the same rule for the tools, and no warning.
+    let unattended = crate::TurnControls { unattended: true, ..Default::default() };
+    let mut quiet = fragile.session("unattended");
+    let (results, warnings) = fragile.turn(&mut quiet, &["read_file.exit", "read_file.note"], unattended).await;
+    holds(&results, &["stopped before it could check this call", "text of note"]);
+    assert_eq!(warnings, [""; 0]);
+    assert_eq!(quiet.take_plugin_warning(true), None);
+}
+
+/// The user is not asked to approve a tool of a stopped plugin: this turn does not have it any more.
+#[tokio::test]
+async fn a_stopped_plugin_leaves_no_tool_and_no_hook_in_the_turn() {
+    let fragile = Fragile::open().await;
+    let (mut servers, ..) = fragile.runtime.tool_connections().await;
+    let warnings = std::cell::RefCell::new(vec![]);
+    let warn = |text| warnings.borrow_mut().push(text);
+    let call = crate::history::ToolCall { id: "c".into(), name: "read_file".into(), arguments: json!({"path": "exit"}).to_string() };
+    let present = |servers: &[crate::mcp::Mcp]| -> Vec<(bool, bool)> {
+        ["mcp_kit__act", "mcp_other__act"].iter().zip(servers)
+            .map(|(tool, server)| (server.contains(tool), server.has_hook("pre_tool_call"))).collect()
+    };
+    assert_eq!(present(&servers), [(true, true), (true, true)]);
+    let mut notices = Default::default();
+    assert!(crate::plugin_hooks::pre_tool_call(&mut servers, &call, None, &mut notices, warn).await.is_some());
+    assert_eq!(present(&servers), [(false, false), (true, true)]);
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut servers, &call, None, &mut notices, warn).await, None);
+    assert_eq!(*warnings.borrow(), [STOPPED]);
+}
+
+/// A guard that answers with an error is alive. It blocks that call, each time, and it stays on.
+#[tokio::test]
+async fn a_live_guard_that_raises_blocks_each_such_call_and_stays_on() {
+    let fragile = Fragile::open().await;
+    let calls = ["read_file.raise", "read_file.note", "read_file.raise", "mcp_kit__act", "read_file.secret"];
+    let (results, warnings) = fragile.turn(&mut fragile.session("chat"), &calls, Default::default()).await;
+    holds(&results, &["hook failed, so the call was blocked", "text of note", "hook failed, so the call was blocked", "ACTED", "no secrets"]);
+    assert_eq!((fragile.marks("kit", "asked"), fragile.marks("kit", "acted")), (2, 1));
+    assert_eq!(warnings, [""; 0]);
+}
+
+/// A server with two tools. `pair` answers `together` when two calls are there at the same time. `wait` tells that it
+/// was called and answers when the test releases it.
+#[derive(Clone)]
+struct Gate {
+    pair: Arc<tokio::sync::Barrier>,
+    called: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn gate(State(gate): State<Gate>, Json(request): Json<Value>) -> axum::response::Response {
+    let reply = |result: Value| Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+    let text = match request["method"].as_str().unwrap() {
+        "initialize" => {
+            let hello = reply(json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}));
+            return ([("mcp-session-id", "gate")], hello).into_response();
+        }
+        "tools/list" => {
+            let tools = ["pair", "wait"].map(|name| json!({"name": name, "inputSchema": {"type": "object"}}));
+            return reply(json!({"tools": tools})).into_response();
+        }
+        "tools/call" if request["params"]["name"] == "wait" => {
+            gate.called.notify_one();
+            gate.release.notified().await;
+            "released"
+        }
+        "tools/call" => match tokio::time::timeout(std::time::Duration::from_secs(10), gate.pair.wait()).await {
+            Ok(_) => "together",
+            Err(_) => "alone",
+        },
+        _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+    };
+    reply(json!({"content": [{"type": "text", "text": text}]})).into_response()
+}
+
+impl Gate {
+    async fn called(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), self.called.notified()).await.expect("the open turn did not call the tool");
+    }
+}
+
+impl Fragile {
+    async fn with_gate() -> (Self, Gate) {
+        let fragile = Self::open().await;
+        let state = Gate { pair: Arc::new(tokio::sync::Barrier::new(2)), called: Default::default(), release: Default::default() };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = Router::new().route("/mcp", post(gate)).with_state(state.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        crate::connector::add_server(&fragile.root, "gate", &url, Default::default(), None, true).unwrap();
+        let parallel = json!({"supports_parallel_tool_calls": true, "sampling": {"enabled": false}, "elicitation": {"enabled": false}});
+        ProfileSettings::update(&fragile.root, json!({"mcp_server_settings": {url: parallel}}).as_object().unwrap()).unwrap();
+        (fragile, state)
+    }
+}
+
+/// Calls that run at the same time are checked one after the other first. The same rule holds there.
+#[tokio::test]
+async fn a_stopped_plugin_blocks_one_call_of_a_parallel_batch() {
+    let (fragile, _gate) = Fragile::with_gate().await;
+    let calls = ["gate__pair.exit", "gate__pair.note", "gate__pair.exit", "mcp_kit__act"];
+    let (results, warnings) = fragile.turn(&mut fragile.session("chat"), &calls, Default::default()).await;
+    holds(&results, &["stopped before it could check this call", "together", "together", "unavailable"]);
+    assert_eq!((fragile.marks("kit", "asked"), fragile.marks("kit", "acted")), (0, 0));
+    assert_eq!(warnings, [STOPPED]);
+}
+
+/// Two chats share the process of a plugin. It ends in the first chat, and the next message there starts a new one,
+/// while the turn of the second chat is open. The second chat follows the same rule and has its own warning.
+#[tokio::test]
+async fn a_second_chat_with_the_same_process_blocks_one_call_and_hears_of_the_stop() {
+    let (fragile, gate) = Fragile::with_gate().await;
+    let (mut first, mut second) = (fragile.session("first"), fragile.session("second"));
+    let open = fragile.turn(&mut second, &["gate__wait", "read_file.note", "read_file.note", "mcp_kit__act", "read_file.secret"], Default::default());
+    let meanwhile = async {
+        gate.called().await;
+        let (_, warnings) = fragile.turn(&mut first, &["read_file.exit"], Default::default()).await;
+        assert_eq!(warnings, [STOPPED]);
+        let (results, warnings) = fragile.turn(&mut first, &["mcp_kit__act"], Default::default()).await;
+        holds(&results, &["ACTED"]);
+        assert_eq!(warnings, [""; 0]);
+        gate.release.notify_one();
+    };
+    let ((results, warnings), ()) = tokio::join!(open, meanwhile);
+    holds(&results, &["released", "stopped before it could check this call", "text of note", "unavailable", "no secrets"]);
+    assert_eq!(warnings, [STOPPED]);
+    assert_eq!(fragile.marks("kit", "acted"), 1, "only the first chat ran the tool");
+}
+
+/// The user turns the plugin off while a turn is open. Mercury ends the process, so that is no fault.
+#[tokio::test]
+async fn a_plugin_that_the_user_turns_off_in_a_turn_blocks_nothing_and_gives_no_warning() {
+    let (fragile, gate) = Fragile::with_gate().await;
+    let mut chat = fragile.session("chat");
+    let open = fragile.turn(&mut chat, &["gate__wait", "read_file.exit", "mcp_kit__act", "read_file.secret"], Default::default());
+    let meanwhile = async {
+        gate.called().await;
+        set_enabled(&fragile.root, "kit", false).unwrap();
+        fragile.runtime.retire_stale().await;
+        gate.release.notify_one();
+    };
+    let ((results, warnings), ()) = tokio::join!(open, meanwhile);
+    holds(&results, &["released", "text of exit", "unavailable", "no secrets"]);
+    assert_eq!(warnings, [""; 0]);
+}
