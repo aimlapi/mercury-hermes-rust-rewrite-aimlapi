@@ -445,7 +445,7 @@ enum PinSlot { Before(String), End }
 #[derive(Clone)]
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), #[cfg(feature = "portal-billing")] Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
-    Edit(text_editor::Action), Send, Stop,
+    Edit(text_editor::Action), Send, Stop, RetryConnection,
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
@@ -503,7 +503,7 @@ enum Message {
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
+            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop", Self::RetryConnection => "RetryConnection",
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
@@ -1052,6 +1052,11 @@ impl Mercury {
         if self.picking_file() {
             return Task::none();
         }
+        // This chat's machine is unreachable: Send is held while the composer strip says so, and
+        // the draft stays exactly as typed.
+        if self.connection_lost() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         if let Some(path) = imports::command_path(&prompt) {
             return self.import_from_composer(path);
@@ -1070,6 +1075,7 @@ impl Mercury {
             && self.chat.connection.as_ref().is_some_and(|connection| !connection.is_stock())
     }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         let prompt = self.composer.text().trim().to_owned();
         if !self.running || imports::command_path(&prompt).is_some() { return self.send(); }
         if delivery == chat_view::Delivery::Interrupt {
@@ -1083,6 +1089,7 @@ impl Mercury {
         self.submit_gateway(prompt)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         if self.slash.history_busy == Some(self.run_id) {
             self.note(tr("Wait for the chat history update to finish."));
             return Task::none();
@@ -1819,6 +1826,7 @@ impl Mercury {
             }
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
+            Message::RetryConnection => return self.retry_chat_connection(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),

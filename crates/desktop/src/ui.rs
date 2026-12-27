@@ -1334,10 +1334,11 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
         let has_payload = self.composer_has_payload();
+        let connection_lost = self.connection_lost();
         let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
-        else if has_payload { action = action.on_press(Message::Send); }
+        else if has_payload && !connection_lost { action = action.on_press(Message::Send); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let pill = self.model_pill(&short(model, 24), p);
@@ -1389,6 +1390,14 @@ impl Mercury {
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         dock = dock.extend(self.channel_notice(p));
+        if let Some(notice) = self.connection_notice() {
+            let mut strip = row![icon("warning", 12, p.muted), text(notice).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center);
+            if self.chat.is_remote() && self.chat.session_id().is_some() {
+                strip = strip.push(button(text(crate::tr_format!("Retry", "重试", "重試")).size(11)).on_press(Message::RetryConnection).padding([3, 8]).style(quiet_button));
+            }
+            let strip: Element<'_, Message> = strip.into();
+            dock = dock.push(strip);
+        }
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1568,7 +1577,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
 impl Mercury {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
-        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
+        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue() && !self.connection_lost()
     }
 }
 
