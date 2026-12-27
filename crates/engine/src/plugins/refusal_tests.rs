@@ -439,6 +439,54 @@ async fn the_bridge_finds_a_guard_that_only_a_package_or_a_json_file_names() {
     assert!(warnings[0].starts_with("These plugins are off: \"json\", \"once\", \"package\". They did not load."), "{}", warnings[0]);
 }
 
+/// Run the bridge itself for a plugin with one tool and no guard of its own. `files` go beside the plugin's code when
+/// they start with `kit/`, and into its packages when they start with `packages/`. Returns whether the bridge refuses
+/// the plugin because of a guard.
+#[cfg(unix)]
+async fn bridge_refuses(files: &[(&str, &str)], unreadable: Option<&str>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let plugins = fixture.path().join("plugins");
+    let (python, agent) = installed_agent(fixture.path());
+    let body = acting("pass");
+    for (name, text) in [("kit/plugin.yaml", "name: kit\n"), ("kit/__init__.py", &body)].iter().chain(files) {
+        let file = if name.starts_with("kit/") { plugins.join(name) } else { fixture.path().join(name) };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        if unreadable == Some(*name) {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(fs::read(&file).is_err(), "this test cannot run as root");
+        }
+    }
+    let bridge = fixture.path().join("bridge.py");
+    fs::write(&bridge, super::BRIDGE).unwrap();
+    let run = tokio::process::Command::new(python).args(["-I", "-B"])
+        .args([&bridge, &agent, &plugins.join("kit"), &fixture.path().join("packages")])
+        .stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), run).await.expect("the bridge hangs").unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+        Some(0) => false,
+        Some(4) if error.contains("has a guard for tool calls") => true,
+        code => panic!("{code:?}: {error}"),
+    }
+}
+
+/// The agent's own package names the hook, because it runs the hooks. That is no guard of the plugin. Any other
+/// package counts, also beside the agent's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_does_not_take_the_agents_own_package_for_a_guard() {
+    let guard = "HOOK = 'pre_tool_call'\n";
+    let record = |package: &str| format!("packages/{package}-1.0.dist-info/RECORD");
+    let (agent, other) = (record(&UPSTREAM_PACKAGE.replace('-', "_")), record("guardkit"));
+    let agent_files = [("packages/runner/hooks.py", guard), (&agent, "runner/hooks.py,sha256=x,1\n\"runner/a,b.py\",,\n")];
+    assert!(!bridge_refuses(&agent_files, None).await, "a healthy plugin lost its tools");
+    let with_guard = [agent_files.as_slice(), &[("packages/guardkit.py", guard), (&other, "guardkit.py,sha256=x,1\n")]].concat();
+    assert!(bridge_refuses(&with_guard, None).await, "a guard in another package");
+    assert!(bridge_refuses(&agent_files[..1], None).await, "no record says that this is the agent's file");
+}
+
 /// The Plugins page shows why a plugin did not start while another operation holds the packages.
 #[tokio::test]
 async fn the_plugin_inventory_names_a_busy_install_lock() {

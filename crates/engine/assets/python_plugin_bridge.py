@@ -1,12 +1,13 @@
 """Serve one upstream Python plugin's tools over MCP stdio for the native desktop.
 
-Run with the installed upstream interpreter: ``python -I bridge.py <hermes-agent root> <plugin dir> [<packages dir>]``.
+Run with the installed upstream interpreter: ``python -I bridge.py <agent root> <plugin dir> [<packages dir>]``.
 The plugin is loaded by the upstream PluginManager (so its register(ctx), config and plugin-host
 isolation behave as in the Python agent) and the tools it registered are listed and dispatched
 through tools.registry. stdout carries the protocol; anything a plugin prints goes to stderr.
 """
 
 import ast
+import csv
 import json
 import os
 import re
@@ -65,13 +66,24 @@ def code_names(source):
     return names + [node.name for node in nodes if isinstance(node, ast.alias)]
 
 
-def sources(folder, suffix):
+def agent_files(packages):
+    """The files of the agent's own package, from the record that pip wrote. They name the hook because they run it."""
+    for record in Path(packages).glob("*.dist-info/RECORD"):
+        name = record.parent.name.partition("-")[0]
+        if re.sub(r"[-_.]+", "-", name).lower() == "hermes-agent":
+            with record.open(encoding="utf-8", newline="") as rows:
+                yield from (os.path.normpath(os.path.join(packages, row[0])) for row in csv.reader(rows) if row)
+
+
+def sources(folder, suffix, skipped=frozenset()):
     """The files of this kind that are not tests. `os.walk` reads a large packages folder faster than `rglob`."""
     for path, folders, files in os.walk(folder):
         folders[:] = set(folders) - TEST_FOLDERS
         for name in files:
             file = os.path.join(path, name)
-            if name.endswith(suffix) and not TEST_FILE.fullmatch(name) and os.path.isfile(file):
+            if not name.endswith(suffix) or TEST_FILE.fullmatch(name) or skipped and os.path.normpath(file) in skipped:
+                continue
+            if os.path.isfile(file):
                 yield Path(file).read_bytes()
 
 
@@ -84,9 +96,10 @@ def names_guard(manifest, directory, packages=()):
         if any(map(NAME.search, code_names(source))):
             return True
     # The bridge can start in each turn, so it parses only the files that have the word.
-    others = [(directory, ".json", json_names)] + [(folder, ".py", code_names) for folder in packages]
-    for folder, suffix, names in others:
-        for source in sources(folder, suffix):
+    others = [(directory, ".json", json_names, frozenset())]
+    others += [(folder, ".py", code_names, frozenset(agent_files(folder))) for folder in packages]
+    for folder, suffix, names, skipped in others:
+        for source in sources(folder, suffix, skipped):
             if b"pre_tool_call" in source and any(map(HOOK.search, names(source))):
                 return True
     return False
