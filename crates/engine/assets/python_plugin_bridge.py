@@ -45,7 +45,10 @@ def code_names(source):
         nodes = list(ast.walk(ast.parse(source)))
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return [source.decode("utf-8", "replace")]
-    texts = [node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    # Standalone strings, including module and function docstrings, cannot supply a guard name.
+    standalone = {node.value for node in nodes if isinstance(node, ast.Expr)}
+    texts = [node.value for node in nodes if isinstance(node, ast.Constant)
+             and isinstance(node.value, str) and node not in standalone]
     names = [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
     names += [node.attr for node in nodes if isinstance(node, ast.Attribute)]
     return names + [node.name for node in nodes if isinstance(node, ast.alias)]

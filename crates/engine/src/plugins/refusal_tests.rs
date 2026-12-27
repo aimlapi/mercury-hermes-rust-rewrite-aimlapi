@@ -364,6 +364,7 @@ async fn the_bridge_serves_a_plugin_that_only_mentions_a_guard() {
         ("words/tests/check.py", guard), ("words/bench/check.py", guard), ("words/kit/test_guard.py", guard),
         ("words/kit/guard_test.py", guard), ("words/kit/conftest.py", guard),
         ("words/notes.yaml", "text: not a pre_tool_call guard\n"),
+        ("words/kit/docs.py", "\"pre_tool_call\"\ndef describe():\n    \"tool_request, tool_execution\"\n    return 1\n"),
         ("words/words.py", "'''No pre_tool_call here.'''\n# pre_tool_call\ntool_requests = tool_request = 'my_pre_tool_call'\nprint('No pre_tool_call runs')\n"),
     ];
     let late = acting("pass").replace("return 'RAN'", &format!("ctx.register_hook('pre_' + 'tool_call', {BLOCK}); return 'RAN'"));
