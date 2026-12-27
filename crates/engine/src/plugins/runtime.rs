@@ -1,7 +1,7 @@
 //! Profile-owned activations of the embedded Python plugin host.
 use super::{
-    InstallationLock, Installed, RefusedPlugin, StartupBusy, config, config_schema, connect_mcp, dir, installed,
-    lock_plugin_startup, prefix, python_host, python_packages, valid_name, yaml_field,
+    Fault, InstallationLock, Installed, RefusedPlugin, StartupBusy, config, config_schema, connect_mcp, dir, installed,
+    lock_plugin_startup, prefix, python_host, python_packages, stays_stopped, valid_name, yaml_field,
     provenance::{PluginAdmission, ProvenanceState, provenance_status},
 };
 use crate::{
@@ -527,6 +527,11 @@ impl PluginRuntime {
                 && candidate.installed.enabled && candidate.installed.servers.iter().any(|kind| kind == "python")
             {
                 errors.push(format!("{}: {issue}", candidate.installed.title));
+                // An install can replace the files between the record and the check: only a check under the lock counts.
+                let (root, id) = (self.root.clone(), candidate.installed.name.clone());
+                if tokio::task::spawn_blocking(move || stays_stopped(&root, &id)).await.unwrap_or(false) {
+                    refused.push(RefusedPlugin::new(&candidate.installed, Fault::CheckFailed));
+                }
             }
             let Some(slot) = candidate.activation else { continue };
             let connection = match slot.open(self).await {
@@ -536,7 +541,7 @@ impl PluginRuntime {
                 // The installed agent would serve these tools without the plugin's hooks.
                 Err(error) if !candidate.exclusive && error.is::<StalePackages>() => {
                     errors.push(format!("{}: {error}", candidate.installed.title));
-                    refused.push(RefusedPlugin { id: candidate.installed.name.clone(), title: candidate.installed.title.clone() });
+                    refused.push(RefusedPlugin::new(&candidate.installed, Fault::OldPackages));
                     None
                 }
                 // A busy lock means that nothing checked the packages: no bridge either.
@@ -545,6 +550,8 @@ impl PluginRuntime {
                         Ok(bridge) => Some(bridge),
                         Err(bridge) => {
                             errors.push(format!("{}: {error}; {bridge}", candidate.installed.title));
+                            // It can have a guard, and nothing that failed to load can tell.
+                            refused.push(RefusedPlugin::new(&candidate.installed, Fault::NotLoaded));
                             None
                         }
                     }

@@ -14,7 +14,7 @@ You can stop at the end of this section.
 
 **Goal.** Mirror the public Hermes plugin SDK, run the behaviour in Rust, and reach full parity in stages.
 
-**First milestone (M1).** One unchanged SDK plugin with one tool and one working guard. If a profile requires a guard that Mercury cannot run, Mercury blocks the affected actions.
+**First milestone (M1).** One unchanged SDK plugin with one tool and one working guard. If a guard cannot load, disable that plugin’s tools and warn in chat. Native tools and unrelated plugins stay available.
 
 **Claims now.**
 
@@ -31,8 +31,8 @@ You can stop at the end of this section.
 now:                    A      D      S      B2a (in progress)
 B2a results ----------> binding decision --+
 pydantic decision ----> B1 ----------------+--> B2b --> C1 --> C2 --> F1 --+--> M1
-decisions 2 and 3 ----> C4 ------------------------------------------------+
-also:       decision 3 --> C1          decision 5 --> B2b and later
+guard policy agreed --> C4 ------------------------------------------------+
+also:                                  decision 5 --> B2b and later
 after M1:   E, F2, R, B3       B3 --> C3, I, J, K, L, M
             C3 --> G, H        G --> Q        F2 --> O, P
 other:      S and an agreed definition --> T       a tested replacement --> N
@@ -40,13 +40,13 @@ other:      S and an agreed definition --> T       a tested replacement --> N
 
 A does not block M1. S merges before the first SDK code merges.
 
-**Decisions that are still open.**
+**Decisions.** Rows 2 and 3 are settled.
 
-| # | Question | Our proposal | It blocks |
+| # | Question | Proposal or decision | Needed for |
 |---|---|---|---|
 | 1 | Who coordinates claims? | Lokee86 | New claims |
-| 2 | What makes a profile require a guard? Which actions does the block stop? (Seam 5) | An enabled plugin with a `pre_tool_call` hook or middleware. Block all model tool calls | C4, M1 |
-| 3 | When Mercury refuses a plugin that guards actions, does it also block those actions? | Yes (Seam 5) | C1, C4 |
+| 2 | What happens when an enabled plugin cannot load its tool guard? | Disable that plugin’s tools and warn in chat (Seam 5) | C4, M1 |
+| 3 | Does refusal also block actions outside that plugin? | No. Native tools and unrelated plugins remain available | C1, C4 |
 | 4 | Can the bundled runtime ship `pydantic`? | Yes. `hermes_sdk` needs it (item B1) | B1 |
 | 5 | Does this goal replace the "contained shim" rule for SDK work? | Yes. Please confirm | B2b and later |
 | 6 | Which checks are required on `feature/plugin-sdk`? | A maintainer sets them | First code PR |
@@ -65,7 +65,7 @@ Marks: **PROPOSED** means that we recommend it and no part is undecided. It beco
 
 This plan follows these requirements. Please correct any that is wrong.
 
-- A required guard that Mercury cannot run blocks the affected actions. There is no tools-only fallback, also for legacy guards.
+- When a guard cannot load, the plugin must never serve its tools without that guard. Warn in chat. This applies to legacy plugins too.
 - A recognised part is not a supported part.
 - A, D and B2a start first. The full router and the Python binding design stay open until B2a has results.
 - An unchanged SDK plugin runs end to end early, and is compared with `TestHost`.
@@ -112,7 +112,7 @@ The plugin is the B2a fixture: one tool, and one `tool.before_call` guard that b
 1. The unchanged plugin installs, and its tool runs.
 2. The guard blocks one call and allows another. It also covers Mercury's own tools.
 3. Schemas, validation errors, guard decisions, cancellation and cleanup are compared with the real Hermes loader and with `TestHost`. Each difference is listed.
-4. When the required guard cannot run, Mercury blocks the affected actions and tells the user.
+4. When a guard cannot load, Mercury disables that plugin’s tools and warns in chat. A native tool and a tool from another plugin still work.
 5. The upstream bridge serves no tool of a guard plugin, SDK or legacy.
 6. The regression of item S passes.
 
@@ -185,34 +185,30 @@ Each later design must obey these facts:
 
 New service shapes come with B3.
 
-### Seam 5: recognised, supported, refused, blocked (OPEN)
+### Seam 5: recognised, supported, refused, blocked
 
 | Word | Meaning |
 |---|---|
 | Recognised | Mercury read the declaration and reports it (`unsupported`, `gw/methods/dispatch.rs:1019`). This is not support |
 | Supported | A test shows that the part works in Mercury |
 | Refused | Mercury does not run the plugin. It serves none of its tools, on any path |
-| Blocked | Mercury does not run the actions that a required guard would check |
+| Blocked | A loaded guard stops an individual call |
 
-**Refusal and block are two steps.** Refusal stops a plugin that Mercury cannot run as declared. But refusal also removes its guard, and Mercury's own tools still run. So when the profile requires that guard, Mercury also blocks the affected actions.
+**Decisions 2 and 3.** When an enabled plugin cannot load its guard, refuse that plugin and warn in chat that its checks are absent. Native tools and other plugins stay available. A guard that loaded and then rejects a call or raises an error still blocks that call.
 
 **What happens today (from the code, not observed):**
 
 | Case | Result | Evidence |
 |---|---|---|
-| The host fails to load a plugin that is not marked `exclusive`, the plugin passes admission and its bridge loads. A mixed plugin can register memory without `kind: exclusive`, so it also takes this path | The upstream bridge serves its tools and declares no hooks. No tool call gets its guard | `eng/plugins/runtime.rs:521-529`, `crates/engine/assets/python_plugin_bridge.py:76-90` |
-| The same, for the plugin's own tools | The bridge calls `registry.dispatch`, which calls the handler with no `pre_tool_call` | `nous:tools/registry.py:1020-1043` |
-| Host and bridge both fail | One line on stderr. The turn continues with no guard | `eng/lib.rs:861-863` |
-| Provenance check fails (drift, revoked, unapproved dependencies) | The plugin does not start. One line on stderr | `eng/plugins/runtime.rs:351-360`, `:511-515` |
+| The host fails to load a plugin that is not marked `exclusive`, the plugin passes admission and its bridge loads. A mixed plugin can register memory without `kind: exclusive`, so it also takes this path | The upstream bridge serves its tools and declares no hooks. It serves no tool of a plugin with a guard | `eng/plugins/runtime.rs`, `crates/engine/assets/python_plugin_bridge.py` |
+| A plugin without a guard runs through the bridge | The bridge calls `registry.dispatch` without running hooks | `nous:tools/registry.py:1020-1043` |
+| Host and bridge both fail | A warning in the chat, and one line on stderr. The turn continues with no guard | `eng/lib.rs` |
+| Provenance check fails (drift, revoked, unapproved dependencies) | The plugin does not start. A warning in the chat, and one line on stderr | `eng/plugins/runtime.rs` |
 | A shared worker fails its admission check | No connection and no message | `eng/plugins/runtime.rs:517-519`, `eng/mcp.rs:225-227` |
 | The plugin tools setting is off | No plugin connection, so no hook | `eng/lib.rs:854` |
 | A loaded guard fails during a call | The call is blocked | `eng/plugin_hooks.rs:65-68` |
 
-**Where the block must live (OPEN). This is not a small change.**
-
-- It must be in the engine. A failed guard has no connection to ask: `pre_tool_call` asks only connected servers (`eng/plugin_hooks.rs:56`). A bridge that refuses does not stop Mercury's own tools.
-- The engine calls `pre_tool_call` in two places (`eng/lib.rs:1452`, `eng/mcp_batch.rs:76`). `clarify` and channel attachment reads return before the first one (`eng/lib.rs:1417-1443`). We did not check other paths, such as scheduled scripts or gateway actions.
-- The engine must know before a load that a plugin is a guard. Today it learns hook names from a loaded plugin (`eng/mcp.rs:254`).
+**Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source.
 
 | Source of that knowledge | Gap |
 |---|---|
@@ -220,9 +216,7 @@ New service shapes come with B3.
 | Record from the last good load | None for a plugin that never loaded |
 | Profile setting | The user must know about it |
 
-- A hook subscription has no tool filter (`nous:hermes_sdk/plugin.py:603-624`). So a guard can see each call, and "affected actions" can mean all model tool calls. One broken guard then stops them all.
-
-**Proposal (decision 2).** An enabled plugin is a required guard if its manifest or its last good load shows a `pre_tool_call` hook or middleware. While it cannot run, the engine blocks all model tool calls and tells the user in the chat. The user can disable the plugin. **Not solved:** a legacy plugin that declares nothing and never loaded.
+A working guard can still check calls to native tools. Refusing the plugin removes its checks, so the chat warning must say which plugin is off and what continues to run.
 
 **Legacy guards in the bridge.** After the upstream load, the bridge can read `hooks_registered` and `middleware_registered` (`nous:hermes_cli/plugins.py:246-247`). If they show a guard, it serves no tool. The installed upstream agent can differ from the pinned tree.
 
@@ -237,7 +231,7 @@ Caution: a legacy guard plugin that runs through the bridge today will stop. Thi
 | Load an unchanged SDK plugin | B2b, C1 | not started | not started | B2a prototype in progress |
 | Tool, setup, cleanup, cancellation | C2 | not started | not started | open |
 | Guard (`tool.before_call`) | F1 | not started | not started | open |
-| Block when a required guard cannot run | C4 | not started | not started | open |
+| Disable the affected plugin’s tools when its guard cannot load | C4 | bridge refusal and chat warning | not started | legacy host follow-up open |
 | State, settings and secrets read | C3 | not started | not started | open |
 | Commands, prompt sections, context references | E | not started | not started | open |
 | Other hooks and middleware | F2, O, P | not started | not started | open |
@@ -338,7 +332,7 @@ Each owner is open, unless the card shows a claim.
 - **Result:** Mercury reads a `Plugin`. It reports what it recognises, and refuses what it cannot run safely. Nothing is "supported" only because C1 reads it.
 - **Refused until supported:** hooks with an answer type (`nous:hermes_sdk/hooks.py:439-451`), middleware, `redaction_patterns`, `session_env`, `approval_transport`.
 - **Touches:** `py/host.py:335-344`, `:192-202`, `:244-257`, a new reader, `eng/plugins/runtime.rs:49-78`, the bridge.
-- **Needs first:** B2b and decision 3.
+- **Needs first:** B2b.
 - **Done when (red on base):**
   - A plugin with a CLI command activates, and the list shows `sdk:cli_command` as not supported.
   - A plugin with middleware serves no tool, the error names it, and `setup` does not run.
@@ -369,20 +363,18 @@ Each owner is open, unless the card shows a claim.
   - A guard that raises blocks the call.
   - `RequestApproval` for a tool that the plugin does not own blocks it (`eng/plugin_hooks.rs:75-78`). Report this difference from Hermes.
 
-### C4. Block the affected actions, with no tools-only fallback
+### C4. Disable the affected plugin’s tools and warn in chat
 
 This item is a new split. It does not need the SDK, because the gap exists for legacy guards today.
 
 - **Now:** the table in Seam 5.
-- **Result:** a required guard that cannot run blocks the affected actions, with a message in the chat.
-- **Touches:** a new engine file, the two call sites, `eng/plugins/runtime.rs:511-535`, the bridge.
-- **Needs first:** decisions 2 and 3.
+- **Result:** when a guard cannot load, Mercury disables that plugin’s tools and warns once per chat session.
+- **Touches:** engine plugin loading, admission checks and the upstream bridge.
 - **Done when (red on base):**
-  - A legacy guard that fails to load: the bridge serves no tool, and no affected action runs.
+  - When a legacy guard fails to load, the bridge serves none of its tools. A native tool and another plugin’s tool still work.
   - The same when the provenance check fails or the worker gives no connection.
-  - The plugin tools setting gives the result that decision 2 selects.
-  - When the user disables the plugin, the actions run again.
-  - A profile with no required guard, and a second profile, behave as before.
+  - Intentionally disabling the plugin or turning off plugin tools gives no failure warning.
+  - A healthy plugin and a second profile behave as before.
 
 ### S. Reliquary gateway regression (first merge)
 
@@ -445,7 +437,7 @@ A full card comes before each claim.
 
 ## 8. Risks
 
-1. **The block is strict and not simple.** A wrong rule can stop all tool calls, or let a guarded action run.
+1. **Native tools continue without the missing checks.** The chat warning needs to make that clear.
 2. **Some legacy guards cannot be identified** before a first good load.
 3. **A long branch moves away from `main`.** The porting bot changes `main` frequently.
 4. **Review limits the speed.** We propose at most one PR in review for each owner.
