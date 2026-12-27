@@ -501,6 +501,17 @@ async fn the_bridge_reads_a_large_broken_json_file_quickly() {
     assert!(bridge_refuses(&[("kit/notes.json", r#"{"on": {"hooks": ["post_tool_call,pre_tool_call"]}}"#)], None).await, "a value");
 }
 
+/// Nothing can tell what a file holds that the bridge cannot read, so it counts as a guard.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_counts_a_file_that_it_cannot_read_as_a_guard() {
+    let files = ["packages/lib/secret.py", "kit/data/cache.json", "kit/more.py"].map(|file| (file, "{}"));
+    assert!(!bridge_refuses(&files, None).await, "they are harmless");
+    for (file, _) in files {
+        assert!(bridge_refuses(&files, Some(file)).await, "{file}");
+    }
+}
+
 /// The Plugins page shows why a plugin did not start while another operation holds the packages.
 #[tokio::test]
 async fn the_plugin_inventory_names_a_busy_install_lock() {

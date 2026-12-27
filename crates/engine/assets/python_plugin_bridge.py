@@ -100,6 +100,14 @@ def sources(folder, suffix, skipped=frozenset()):
                 yield Path(file).read_bytes()
 
 
+def has_guard(manifest, directory, packages=()):
+    """Whether the plugin names a guard. A file that cannot be read can hold one, so it counts as a guard."""
+    try:
+        return names_guard(manifest, directory, packages)
+    except OSError:
+        return True
+
+
 def names_guard(manifest, directory, packages=()):
     """Whether the plugin names a guard. It can fail to register one and hide that, so its tables are not enough."""
     declared = [getattr(manifest, field, None) for field in ("provides_hooks", "provides_middleware")]
@@ -138,7 +146,7 @@ def main() -> int:
     if not manifests:
         print(f"No plugin.yaml in {plugin_dir}", file=sys.stderr)
         return 2
-    if names_guard(manifests[0], plugin_dir, sys.argv[3:4]):
+    if has_guard(manifests[0], plugin_dir, sys.argv[3:4]):
         print("The plugin has a guard for tool calls, and this bridge cannot run it", file=sys.stderr)
         return 4
     manager._load_plugin(manifests[0])
