@@ -48,7 +48,20 @@ def hook_like(texts):
 
 
 def json_names(source):
-    return hook_like(re.findall(r'"((?:[^"\\]|\\.)*)"', source.decode("utf-8", "replace")))
+    """The keys and strings that can be hook names. A file that does not parse is one text, as for Python code."""
+    try:
+        items = [json.loads(source)]
+    except (ValueError, RecursionError, MemoryError):
+        return [source.decode("utf-8", "replace")]
+    texts = []
+    for item in items:  # The list grows in the loop.
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            items += [*item, *item.values()]
+        elif isinstance(item, list):
+            items += item
+    return hook_like(texts)
 
 
 def code_names(source):

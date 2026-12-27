@@ -487,6 +487,20 @@ async fn the_bridge_does_not_take_the_agents_own_package_for_a_guard() {
     assert!(bridge_refuses(&agent_files[..1], None).await, "no record says that this is the agent's file");
 }
 
+/// A JSON file is parsed. One that does not parse is searched as text, in a time that grows with its size only.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_reads_a_large_broken_json_file_quickly() {
+    let quotes = "\\\"".repeat(1_000_000);
+    let broken = |word: &str| format!("[\"{word}\", \"{quotes}\n");
+    assert!(bridge_refuses(&[("kit/notes.json", &broken("pre_tool_call"))], None).await);
+    assert!(!bridge_refuses(&[("kit/notes.json", &broken("post_tool_call"))], None).await);
+    let deep = format!("{}\"pre_tool_call\"{}", "[".repeat(200_000), "]".repeat(200_000));
+    assert!(bridge_refuses(&[("kit/notes.json", &deep)], None).await, "nested too deep to parse");
+    assert!(bridge_refuses(&[("kit/notes.json", r#"{"on": [{"pre_tool_call": 1}]}"#)], None).await, "a key");
+    assert!(bridge_refuses(&[("kit/notes.json", r#"{"on": {"hooks": ["post_tool_call,pre_tool_call"]}}"#)], None).await, "a value");
+}
+
 /// The Plugins page shows why a plugin did not start while another operation holds the packages.
 #[tokio::test]
 async fn the_plugin_inventory_names_a_busy_install_lock() {
