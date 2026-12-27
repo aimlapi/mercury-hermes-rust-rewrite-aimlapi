@@ -35,8 +35,19 @@ def add_compatible_packages(directory):
 GUARDS = ("pre_tool_call", "tool_request", "tool_execution")
 # The same guards as the plugin SDK and the agent's constants name them.
 NAME = re.compile(rf"\b(?:{'|'.join(GUARDS)}|before_call|TOOL_(?:REQUEST|EXECUTION)_MIDDLEWARE)\b")
+# In a package or a JSON file only this name counts: agent libraries use words such as `tool_execution` for other things.
+HOOK = re.compile(r"\bpre_tool_call\b")
 TEST_FOLDERS = {"test", "tests", "bench"}
 TEST_FILE = re.compile(r"(?:test_.*|.*_test|conftest)\.py")
+
+
+def hook_like(texts):
+    """The texts that can be hook names, or a list of them: each word has an underscore. A sentence does not pass."""
+    return [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
+
+
+def json_names(source):
+    return hook_like(re.findall(r'"((?:[^"\\]|\\.)*)"', source.decode("utf-8", "replace")))
 
 
 def code_names(source):
@@ -49,22 +60,35 @@ def code_names(source):
     standalone = {node.value for node in nodes if isinstance(node, ast.Expr)}
     texts = [node.value for node in nodes if isinstance(node, ast.Constant)
              and isinstance(node.value, str) and node not in standalone]
-    names = [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
+    names = hook_like(texts)
     names += [node.attr for node in nodes if isinstance(node, ast.Attribute)]
     return names + [node.name for node in nodes if isinstance(node, ast.alias)]
 
 
-def names_guard(manifest, directory):
+def sources(folder, suffix):
+    """The files of this kind that are not tests. `os.walk` reads a large packages folder faster than `rglob`."""
+    for path, folders, files in os.walk(folder):
+        folders[:] = set(folders) - TEST_FOLDERS
+        for name in files:
+            file = os.path.join(path, name)
+            if name.endswith(suffix) and not TEST_FILE.fullmatch(name) and os.path.isfile(file):
+                yield Path(file).read_bytes()
+
+
+def names_guard(manifest, directory, packages=()):
     """Whether the plugin names a guard. It can fail to register one and hide that, so its tables are not enough."""
     declared = [getattr(manifest, field, None) for field in ("provides_hooks", "provides_middleware")]
     if NAME.search(json.dumps(declared, default=str)):
         return True
-    for file in Path(directory).rglob("*.py"):
-        folders = file.relative_to(directory).parts[:-1]
-        if TEST_FOLDERS.intersection(folders) or TEST_FILE.fullmatch(file.name) or not file.is_file():
-            continue
-        if any(map(NAME.search, code_names(file.read_bytes()))):
+    for source in sources(directory, ".py"):
+        if any(map(NAME.search, code_names(source))):
             return True
+    # The bridge can start in each turn, so it parses only the files that have the word.
+    others = [(directory, ".json", json_names)] + [(folder, ".py", code_names) for folder in packages]
+    for folder, suffix, names in others:
+        for source in sources(folder, suffix):
+            if b"pre_tool_call" in source and any(map(HOOK.search, names(source))):
+                return True
     return False
 
 
@@ -88,7 +112,7 @@ def main() -> int:
     if not manifests:
         print(f"No plugin.yaml in {plugin_dir}", file=sys.stderr)
         return 2
-    if names_guard(manifests[0], plugin_dir):
+    if names_guard(manifests[0], plugin_dir, sys.argv[3:4]):
         print("The plugin has a guard for tool calls, and this bridge cannot run it", file=sys.stderr)
         return 4
     manager._load_plugin(manifests[0])

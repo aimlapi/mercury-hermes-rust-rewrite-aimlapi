@@ -208,7 +208,7 @@ New service shapes come with B3.
 | The plugin tools setting is off | No plugin connection, so no hook | `eng/lib.rs:854` |
 | A loaded guard fails during a call | The call is blocked | `eng/plugin_hooks.rs:65-68` |
 
-**Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source.
+**Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source. It also looks for `pre_tool_call` in the plugin's JSON files and in the Python code of its installed packages. It does not look there for the middleware names, because agent libraries use those words for other things.
 
 | Source of that knowledge | Gap |
 |---|---|

@@ -52,7 +52,8 @@ fn bridge_interpreter(folder: &Path) -> PathBuf {
     interpreter
 }
 
-/// Install one plugin with a dependency. `old` leaves the packages a Python 3.13 install made.
+/// Install one plugin with a dependency. `old` leaves the packages a Python 3.13 install made. The file
+/// `<name>-packages/guardkit.py` beside the source becomes one more package.
 fn install(root: &Path, sources: &Path, name: &str, title: &str, manifest: &str, body: &str, old: bool) {
     let source = sources.join(name);
     fs::create_dir_all(&source).unwrap();
@@ -72,7 +73,9 @@ fn install(root: &Path, sources: &Path, name: &str, title: &str, manifest: &str,
     }));
     fs::create_dir_all(root.join("plugins")).unwrap();
     fs::write(&policy, serde_json::to_vec(&approvals).unwrap()).unwrap();
+    let kit = fs::read(sources.join(format!("{name}-packages/guardkit.py"))).ok();
     install_checkout(root, &catalog, &source, None, move |stage, _| {
+        if let Some(kit) = &kit { fs::write(stage.join("guardkit.py"), kit)? }
         fs::write(stage.join("tiny.py"), "VALUE = 'ready'\n")?;
         if old {
             fs::write(stage.join("native.cpython-313-x86_64-linux-gnu.so"), "")?;
@@ -315,7 +318,8 @@ def get_plugin_manager(): return manager
 }
 
 /// Run one turn with plugins that only the installed agent can load. Each is a name, more manifest lines and the
-/// code; `files` go into the plugin folders. Returns the served plugins, the tool results and the chat warnings.
+/// code; `files` go into the plugin folders. `read_file` reads a note. Returns the served plugins, the tool results
+/// and the chat warnings.
 #[cfg(unix)]
 async fn bridged(plugins: &[(&str, &str, String)], files: &[(&str, &str)], calls: &[&'static str]) -> (Vec<String>, Vec<String>, Vec<String>) {
     assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
@@ -336,7 +340,8 @@ async fn bridged(plugins: &[(&str, &str, String)], files: &[(&str, &str)], calls
     let (model, config) = model().await;
     let mut session = Session::open_for_profile(&fixture.path().join("chat"), Some(&work), &root).unwrap();
     session.set_plugin_runtime(Arc::clone(&runtime));
-    model.calls.lock().unwrap().extend(calls.iter().map(|name| (*name, "{}".into())));
+    fs::write(work.join("note.txt"), "built-in tools still run").unwrap();
+    model.calls.lock().unwrap().extend(calls.iter().map(|name| (*name, json!({"path": "note.txt"}).to_string())));
     let (warnings, offered) = turn(&mut session, &model, &config, Default::default()).await;
     let served = offered.iter().filter_map(|name| name.strip_prefix("mcp_")?.strip_suffix("__act")).map(str::to_owned).collect();
     let results = model.requests.lock().unwrap().last().unwrap()["messages"].as_array().unwrap().iter()
@@ -364,6 +369,9 @@ async fn the_bridge_serves_a_plugin_that_only_mentions_a_guard() {
         ("words/tests/check.py", guard), ("words/bench/check.py", guard), ("words/kit/test_guard.py", guard),
         ("words/kit/guard_test.py", guard), ("words/kit/conftest.py", guard),
         ("words/notes.yaml", "text: not a pre_tool_call guard\n"),
+        ("words/hooks.json", r#"{"my_pre_tool_call": ["no pre_tool_call here", "post_tool_call"], "tool_execution": {}}"#),
+        ("words/tests/hooks.json", r#"["pre_tool_call"]"#),
+        ("words-packages/guardkit.py", "'''No pre_tool_call here.'''\n# pre_tool_call\ntool_request = tool_execution = 'tool_execution'\n"),
         ("words/kit/docs.py", "\"pre_tool_call\"\ndef describe():\n    \"tool_request, tool_execution\"\n    return 1\n"),
         ("words/words.py", "'''No pre_tool_call here.'''\n# pre_tool_call\ntool_requests = tool_request = 'my_pre_tool_call'\nprint('No pre_tool_call runs')\n"),
     ];
@@ -403,6 +411,32 @@ async fn the_bridge_serves_no_tool_of_a_plugin_with_a_guard() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let off = "These plugins are off: \"broken\", \"computed\", \"constant\", \"declared\", \"hook\", \"layer\", \"listed\", \"request\", \"sdk\", \"swallowed\", \"unreadable\", \"wrapped\". They did not load.";
     assert!(warnings[0].starts_with(off), "{}", warnings[0]);
+}
+
+/// The guard is not in the plugin's own code: only a package or a JSON file names it. In `json` and `package` the
+/// registration fails and the plugin hides that. In `once` the package registers its guard one time only, and the
+/// built-in host used that up. The other plugin and Mercury's own tools still run.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridge_finds_a_guard_that_only_a_package_or_a_json_file_names() {
+    let attach = format!("def attach(ctx): ctx.register_hook('pre_tool_call', {BLOCK})\n");
+    let once = format!("import os\nMARK = os.path.join(os.environ['PLUGIN_DATA'], 'installed')\ndef attach(ctx):\n    \
+        if not os.path.exists(MARK):\n        open(MARK, 'w').close()\n        ctx.register_hook('pre_tool_call', {BLOCK})\n");
+    // The bridge gives a plugin its packages when the agent has the same Python. This line stands for that.
+    let packages = "import sys\nsys.path.extend(sys.argv[3:4])\nimport guardkit\n";
+    let (served, results, warnings) = bridged(&[
+        ("json", "", acting("try:\n        import absent, json; ctx.register_hook(*json.load(open('hooks.json')), print)\n    except ImportError: pass")),
+        ("once", "", acting("pass").replace("import only_upstream\n", packages)
+            .replace("def register(ctx):\n", "def register(ctx):\n    guardkit.attach(ctx)\n    import only_upstream\n")),
+        ("package", "", acting("try:\n        import guardkit; guardkit.attach(ctx)\n    except ImportError: pass")),
+        ("plain", "", acting("pass")),
+    ], &[
+        ("json/hooks.json", r#"["pre_tool_call"]"#), ("once-packages/guardkit.py", &once), ("package-packages/guardkit.py", &attach),
+    ], &["mcp_json__act", "mcp_once__act", "mcp_package__act", "mcp_plain__act", "read_file"]).await;
+    let ran: Vec<bool> = results.iter().map(|text| text.contains("RAN") || text.contains("built-in tools still run")).collect();
+    assert_eq!((served, ran), (vec!["plain".to_owned()], vec![false, false, false, true, true]), "{results:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("These plugins are off: \"json\", \"once\", \"package\". They did not load."), "{}", warnings[0]);
 }
 
 /// The Plugins page shows why a plugin did not start while another operation holds the packages.
