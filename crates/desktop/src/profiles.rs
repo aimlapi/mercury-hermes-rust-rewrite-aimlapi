@@ -272,6 +272,12 @@ fn open_section(app: &mut Mercury, section: Option<Section>) -> Task<Message> {
     Task::none()
 }
 
+pub(super) fn window_command(path: &Path) -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.env("MERCURY_DATA_DIR", path);
+    Ok(command)
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::ContextRefreshed(target, result) => {
@@ -376,12 +382,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Soul(edit) => if state.soul_saved.is_some() { state.soul.perform(edit); },
         Action::SaveSoul | Action::SaveSoulAndRefresh => if state.soul_saved.is_some() && let Some(name) = &state.selected {
             let text = state.soul.text();
-            match library.set_profile_soul(name, &text, state.selected_identity.as_deref()) {
+            match library.save_profile_soul(name, &text, state.selected_identity.as_deref(), state.soul_saved.as_deref()) {
                 Ok(()) => {
                     state.soul_saved = Some(text); state.error = None; state.notice = Some(tr(INSTRUCTION_SAVE_NOTICE).into());
                     if let Some(profile) = refresh_profile { return refresh_instructions(app, profile); }
                 }
-                Err(e) => state.error = Some(format!("{e:#}")),
+                Err(e) => { state.notice = None; state.error = Some(tr(&format!("{e:#}")).into()); }
             }
         },
         Action::Export => if let Some(name) = state.selected.clone() {
@@ -398,7 +404,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             Err(e) => state.error = Some(e),
         },
         Action::Open(name) => match library.profile_path(&name) {
-            Ok(path) => match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).env("MERCURY_DATA_DIR", &path).spawn()) {
+            Ok(path) => match window_command(&path).and_then(|mut command| command.spawn()) {
                 Ok(_) => state.notice = Some(crate::tr_format!("Opened {name} in a new window.", "已在新窗口中打开 {name}。", "已在新視窗中開啟 {name}。")),
                 Err(e) => state.error = Some(crate::tr_format!("Could not open a window: {e}", "无法打开窗口：{e}", "無法開啟視窗：{e}")),
             },

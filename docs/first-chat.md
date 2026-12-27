@@ -49,11 +49,15 @@ Open **Context usage** in the status bar to see the estimated size of the conver
 
 A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If ChatGPT limits a turn or a background task in this chat, the panel warns you even if a fallback answered. Use **Refresh** to check the allowance. A rate limit alone cannot tell you how much of the plan remains. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
 
+If ChatGPT reports a limit and both the five-hour and weekly windows are full, check each reset time. When either is missing, the panel shows **Reset time unavailable** and still shows any known times. Select **Refresh** to check again.
+
 In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
+
+To switch local profiles, select another profile under **Agents** and choose **Open in its window**. Your unsent text, attached files and any pending tool approval stay in the original chat. Return to that window to approve the tool or send the draft.
 
 ## Open a Hermes Cloud chat
 
@@ -184,6 +188,8 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 ## Work with project files
 
 In the composer, use the reference picker to include a file’s contents or a folder’s directory listing in your message. You can also browse into a directory to select a file. The picker quotes paths containing spaces so the complete name reaches the gateway.
+
+You can leave **Library** (called **Artifacts** in the other layout) open while a local reply finishes. New files from that turn appear automatically. To inspect a file, select it in the list. If you were already reading another file, its preview stays open.
 
 If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
 
