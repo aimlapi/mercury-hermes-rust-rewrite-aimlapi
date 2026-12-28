@@ -182,7 +182,9 @@ impl Presets {
 async fn open(slot: &Slot, home: &Path, cancel: &CancellationToken) -> Result<CompletionInference> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => anyhow::bail!("Mixture cancelled before dispatch"),
+        _ = cancel.cancelled() => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted, "Mixture cancelled before dispatch",
+        ).into()),
         route = slot.open(home) => route.map_err(|_| anyhow::anyhow!("Cannot resolve mixture endpoint or model")),
     }
 }
@@ -263,7 +265,19 @@ pub async fn chat(
         None => (None, args.trim()),
     };
     let presets = Presets::load(home).context("Check the profile mixture presets")?;
-    let mut report = presets.run(home, name, question, stop).await?;
+    let mut report = match presets.run(home, name, question, stop).await {
+        Ok(report) => report,
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted) => Report {
+            preset: name.unwrap_or(&presets.default_preset).into(),
+            advisors: Vec::new(),
+            advisor_spend: Vec::new(),
+            aggregator: Outcome::Skipped,
+            aggregator_spend: None,
+            answer: None,
+        },
+        Err(error) => return Err(error),
+    };
     let status = if stop.is_cancelled() {
         Status::Interrupted
     } else if report.answer.is_none() {

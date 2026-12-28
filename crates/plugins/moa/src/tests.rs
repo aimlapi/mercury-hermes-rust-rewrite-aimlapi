@@ -471,6 +471,20 @@ async fn chat_uses_the_default_only_when_no_preset_was_requested() {
         assert!(chat(f.home.path(), invalid, &f.cancel).await.is_err());
     }
     assert!(f.calls.lock().unwrap().is_empty());
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let interrupted = chat(f.home.path(), "/moa compare", &stop).await.unwrap();
+    assert_eq!(interrupted.status, mercury_engine::Status::Interrupted);
+    assert_eq!(interrupted.model, "moa/normal");
+    let [mercury_engine::Entry::Assistant { text, .. }] = interrupted.entries.as_slice() else {
+        panic!()
+    };
+    let usage: serde_json::Value = serde_json::from_str(text.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+    assert_eq!(usage["advisors"], json!([]));
+    assert_eq!(usage["advisor_spend"], json!([]));
+    assert_eq!(usage["aggregator_spend"], json!(null));
+    assert!(chat(f.home.path(), "/moa --preset unknown compare", &stop).await.is_err());
+    assert!(f.calls.lock().unwrap().is_empty());
     let turn = chat(f.home.path(), "/moa compare", &f.cancel)
         .await
         .unwrap();
