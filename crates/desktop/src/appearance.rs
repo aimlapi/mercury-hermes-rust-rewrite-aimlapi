@@ -312,12 +312,25 @@ pub(super) enum Action {
     ResetTerminalFont,
     ChatScale(u16),
     UiScale(u16),
+    /// One step of the UI scale: `true` grows it, `false` shrinks it.
+    Zoom(bool),
+    ZoomReset,
     ReopenLastChat(bool),
     Persist(u64),
 }
 impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Appearance action")
+    }
+}
+
+/// The offered UI scale one step larger or smaller than `current`, clamped at both ends.
+/// A value that is not one of the offered steps moves to the nearest step in that direction.
+fn zoom_step(current: u16, larger: bool) -> u16 {
+    if larger {
+        UI_SCALES.iter().copied().find(|value| *value > current).unwrap_or(UI_SCALES[UI_SCALES.len() - 1])
+    } else {
+        UI_SCALES.iter().copied().rev().find(|value| *value < current).unwrap_or(UI_SCALES[0])
     }
 }
 
@@ -469,6 +482,14 @@ impl State {
                 if UI_SCALES.contains(&value) {
                     self.preferences.ui_scale = value;
                 }
+                false
+            }
+            Action::Zoom(larger) => {
+                self.preferences.ui_scale = zoom_step(self.preferences.ui_scale, larger);
+                false
+            }
+            Action::ZoomReset => {
+                self.preferences.ui_scale = 100;
                 false
             }
             Action::ReopenLastChat(value) => {
@@ -1397,7 +1418,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         for artwork in group {
             let selected = painted == Some(*artwork); let accent_ink = p.accent;
             let mut tile = column![super::shell_art::thumbnail::<Message>(*artwork, app.dark),
-                row![text(artwork.id()[..1].to_uppercase() + &artwork.id()[1..]).size(12), Space::new().width(Fill),
+                row![text(tr(artwork.label())).size(12), Space::new().width(Fill),
                     text(if selected { tr("Selected") } else { "" }).size(11).color(accent_ink)].padding([6, 8])].spacing(0);
             tile = tile.width(Fill);
             line = line.push(button(tile).padding(0).width(Fill).on_press(Message::PortalArtwork(*artwork)).style(move |_, status| button::Style {

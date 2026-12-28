@@ -17,6 +17,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod accessibility;
 mod focus_order;
 mod project_folder;
 mod imports;
@@ -239,6 +240,7 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    mercury_gateway::register_model_providers()?;
     if let Some(code) = mercury_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
     let command = std::env::args_os().nth(1);
@@ -445,7 +447,7 @@ enum PinSlot { Before(String), End }
 #[derive(Clone)]
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), #[cfg(feature = "portal-billing")] Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
-    Edit(text_editor::Action), Send, Stop,
+    Edit(text_editor::Action), Send, Stop, RetryConnection,
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
@@ -526,7 +528,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", #[cfg(feature = "portal-billing")] Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_) | Self::RetryConnection => "Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", #[cfg(feature = "portal-billing")] Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -712,12 +714,15 @@ impl Mercury {
         // the composer cannot tell the model takes an effort level, so the reasoning control is hidden.
         if app.ready() || app.is_portal() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
-        let (main_window, open) = iced::window::open(window_settings(app.appearance.preferences.ui_scale as f32 / 100.0));
+        let (main_window, open) = accessibility::open(
+            window_settings(app.appearance.preferences.ui_scale as f32 / 100.0),
+            |id| Message::WindowId(Some(id)), |id| Message::WindowInput(id, window_keys::Input::Read),
+        );
         app.webview.window = Some(main_window);
         // Resolve the OS theme before the first window exists, so the first frame
         // already uses the system light/dark choice instead of repainting after
         // the theme query returns.
-        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
+        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open));
         #[cfg(feature = "ui-test")]
         if std::env::var_os("MERCURY_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
@@ -1052,6 +1057,11 @@ impl Mercury {
         if self.picking_file() {
             return Task::none();
         }
+        // This chat's machine is unreachable: Send is held while the composer strip says so, and
+        // the draft stays exactly as typed.
+        if self.connection_lost() {
+            return Task::none();
+        }
         let prompt = self.composer.text().trim().to_owned();
         if let Some(path) = imports::command_path(&prompt) {
             return self.import_from_composer(path);
@@ -1070,6 +1080,7 @@ impl Mercury {
             && self.chat.connection.as_ref().is_some_and(|connection| !connection.is_stock())
     }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         let prompt = self.composer.text().trim().to_owned();
         if !self.running || imports::command_path(&prompt).is_some() { return self.send(); }
         if delivery == chat_view::Delivery::Interrupt {
@@ -1083,6 +1094,7 @@ impl Mercury {
         self.submit_gateway(prompt)
     }
     fn send_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
+        if self.connection_lost() { return Task::none(); }
         if self.slash.history_busy == Some(self.run_id) {
             self.note(tr("Wait for the chat history update to finish."));
             return Task::none();
@@ -1273,6 +1285,12 @@ impl Mercury {
             self.attach_menu = false;
             return Some(widget::operation::focus(COMPOSER_ID));
         }
+        if self.screen == Screen::Cron {
+            return self.escape_scheduled(*modifiers, window);
+        }
+        if let Some(task) = self.escape_chat_input(*modifiers, window) {
+            return Some(task);
+        }
         if status != iced::event::Status::Ignored { return None; }
         if self.artwork.is_some() && self.screen == Screen::Artifacts
             && let Some(message) = self.artifacts.portal_key(event) { return Some(self.update(Message::Artifacts(message))); }
@@ -1283,8 +1301,34 @@ impl Mercury {
         self.attach_menu = false;
         Some(Task::none())
     }
-    /// A settings page with nothing layered over it.
-    fn settings_uncovered(&self) -> bool {
+    /// Cancel an inline chat rename or close sidebar chat search on plain Escape in the main
+    /// window, even when the text input captured the key, and return focus to the composer.
+    fn escape_chat_input(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
+        if self.screen != Screen::Chat || (!self.chat_search && self.rename.is_none()) { return None; }
+        if self.layout_menu || self.attach_menu || self.statusbar.menu.is_some() { return None; }
+        if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
+        if self.rename.is_some() {
+            self.rename = None;
+            return Some(widget::operation::focus(COMPOSER_ID));
+        }
+        let _ = self.toggle_chat_search();
+        Some(widget::operation::focus(COMPOSER_ID))
+    }
+    /// Handle plain Escape on the uncovered Routines screen (even when a form or search input
+    /// captured the key): step back through dialogs, gallery, editor, or search before returning
+    /// to Chat and focusing the composer.
+    fn escape_scheduled(&mut self, modifiers: keyboard::Modifiers, window: iced::window::Id) -> Option<Task<Message>> {
+        if self.webview.window != Some(window) || !modifiers.is_empty() || !self.main_window_uncovered() { return None; }
+        if let Some(action) = self.scheduled.escape_action() {
+            return Some(self.update(Message::Scheduled(action)));
+        }
+        self.screen = Screen::Chat;
+        self.layout_menu = false;
+        self.attach_menu = false;
+        Some(widget::operation::focus(COMPOSER_ID))
+    }
+    /// Whether the main window has no modal, overlay, or floating input surface layered over it.
+    fn main_window_uncovered(&self) -> bool {
         let covered = [
             self.commands.is_open(),
             self.models.picker,
@@ -1298,7 +1342,11 @@ impl Mercury {
             self.quick_entry.window.is_some(),
             self.hud.on,
         ];
-        matches!(self.screen, Screen::Provider | Screen::Import) && !covered.contains(&true)
+        !covered.contains(&true)
+    }
+    /// A settings page with nothing layered over it.
+    fn settings_uncovered(&self) -> bool {
+        matches!(self.screen, Screen::Provider | Screen::Import) && self.main_window_uncovered()
     }
     /// ⌘W/Ctrl+W typed in `window`: the HUD leaves HUD mode, a repeat or a chord
     /// landing as focus arrives is swallowed, Quick Entry dismisses itself,
@@ -1320,13 +1368,43 @@ impl Mercury {
     fn window_input(&mut self, window: iced::window::Id, input: window_keys::Input) -> Task<Message> {
         match input {
             window_keys::Input::Key(event, status) => self.dispatch_keyboard(event, status, window),
-            window_keys::Input::Focus => {
-                self.key_clock.note_focus(window, std::time::Instant::now());
+            window_keys::Input::Read => self.read_surface(window),
+            window_keys::Input::Viewport => Task::none(),
+            window_keys::Input::Focus(focused) => {
+                if focused { self.key_clock.note_focus(window, std::time::Instant::now()); }
+                accessibility::focus(window, focused);
                 Task::none()
             }
         }
     }
 
+    /// A key the command palette owns while it is open: its own toggle, then its list handler.
+    fn palette_key(&mut self, event: &keyboard::Event, status: iced::event::Status, action: Option<shortcuts::Action>) -> Option<Task<Message>> {
+        if !self.commands.is_open() { return None; }
+        if action == Some(shortcuts::Action::Palette) { return Some(self.update(Message::OpenCommands)); }
+        if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(event) {
+            return Some(self.update(Message::Commands(message)));
+        }
+        Some(Task::none())
+    }
+    /// Zoom in, zoom out or reset the UI scale from a keyboard shortcut.
+    fn zoom_shortcut(&mut self, action: shortcuts::Action) -> Task<Message> {
+        let zoom = match action {
+            shortcuts::Action::ZoomIn => appearance::Action::Zoom(true),
+            shortcuts::Action::ZoomOut => appearance::Action::Zoom(false),
+            _ => appearance::Action::ZoomReset,
+        };
+        self.update(Message::Appearance(zoom))
+    }
+    fn focus_composer_shortcut(&mut self, event: &keyboard::Event) -> Task<Message> {
+        if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
+        if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = event
+            && character.as_str() == "/" && modifiers.is_empty() {
+            self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
+            if let Err(error) = self.save_draft() { self.error(error); }
+        }
+        widget::operation::focus(COMPOSER_ID)
+    }
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
@@ -1339,13 +1417,7 @@ impl Mercury {
         if let Some(task)=reasoning::keyboard(self,&event).or_else(||self.settings_tab(&event,status,window)){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
-        if self.commands.is_open() {
-            if action == Some(shortcuts::Action::Palette) { return self.update(Message::OpenCommands); }
-            if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(&event) {
-                return self.update(Message::Commands(message));
-            }
-            return Task::none();
-        }
+        if let Some(task) = self.palette_key(&event, status, action) { return task; }
         if let Some(action) = action {
             use shortcuts::Action;
             return match action {
@@ -1366,22 +1438,17 @@ impl Mercury {
                 Action::Files => self.update(Message::Navigate(Screen::Files)),
                 Action::Terminal => self.update(Message::Navigate(Screen::Terminal)),
                 Action::NewTerminal => self.palette_command(commands::Command::NewTerminal),
+                Action::ApprovePending => self.answer_pending_approval(true, window, &event),
+                Action::DenyPending => self.answer_pending_approval(false, window, &event),
                 Action::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
                 Action::Hud=>self.update(Message::Hud(hud::Action::Toggle)),
             Action::FlipPanes => self.update(Message::FlipPanes),
+                Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => self.zoom_shortcut(action),
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
                 Action::ArchiveSession | Action::UndoArchive => archive_undo::shortcut(self, action),
                 Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("mercury-session-search") }
-                Action::FocusComposer => {
-                    if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
-                    if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = &event
-                        && character.as_str() == "/" && modifiers.is_empty() {
-                        self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
-                        if let Err(error) = self.save_draft() { self.error(error); }
-                    }
-                    widget::operation::focus(COMPOSER_ID)
-                }
+                Action::FocusComposer => self.focus_composer_shortcut(&event),
             };
         }
         if let Some(task) = self.dispatch_escape(&event, status, window) { return task; }
@@ -1407,6 +1474,11 @@ impl Mercury {
     }
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
+        if let Message::WindowInput(id, window_keys::Input::Read) = message { return self.read_surface(id); }
+        if let Message::WindowInput(id, window_keys::Input::Viewport) = message {
+            if self.webview.window == Some(id) { accessibility::changed(|id| self.read_surface(id)); }
+            return Task::none();
+        }
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
@@ -1419,6 +1491,7 @@ impl Mercury {
             true
         });
         self.reveal.sync(self.floating_surface(), now);
+        accessibility::changed(|id| self.read_surface(id));
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])
@@ -1783,6 +1856,7 @@ impl Mercury {
             }
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
+            Message::RetryConnection => return self.retry_chat_connection(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
@@ -1796,19 +1870,7 @@ impl Mercury {
                 let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
                 return Task::batch([policy,roster]);
             }
-            Message::GatewayOffline(source) => {
-                let Some(conn) = source.upgrade() else { return Task::none() };
-                let route = &conn.route;
-                if !self.gateway_pool.get(route).is_some_and(|live| Arc::ptr_eq(live, &conn)) {
-                    return Task::none();
-                }
-                // Retire outstanding rows, but keep the pooled connection for Retry.
-                self.machines.invalidate(route);
-                if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
-                    self.bots.clear_remote(); teams::disconnected(self,route);
-                    return self.gateway_update(remote::Update::Offline(tr("Gateway disconnected").into()));
-                }
-            }
+            Message::GatewayOffline(source) => return self.gateway_offline(source),
             Message::Teams(action) => return teams::update(self, action),
             Message::GatewayScope(scope) => return self.select_gateway_scope(scope),
             Message::GatewayQueue(sid, id, resume) => return self.change_pending(sid, id, resume),
@@ -2409,6 +2471,7 @@ impl Mercury {
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
                 self.finish_recovery();
+                accessibility::close();
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
@@ -2700,7 +2763,9 @@ impl Mercury {
 fn window_input_event(event: iced::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
     let input = match event {
         iced::Event::Keyboard(event) => window_keys::Input::Key(event, status),
-        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus,
+        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus(true),
+        iced::Event::Window(iced::window::Event::Unfocused) => window_keys::Input::Focus(false),
+        other if accessibility::viewport_changed(&other, status) => window_keys::Input::Viewport,
         _ => return None,
     };
     Some(Message::WindowInput(window, input))

@@ -19,6 +19,8 @@ pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const MARTLLM: &str = "https://api.martllm.com/v1";
+pub const HARYAI: &str = "https://api.haryai.com/v1";
+pub const TRUSTEDROUTER: &str = "https://api.trustedrouter.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -68,6 +70,11 @@ pub enum ProviderKind {
     OpenCodeGo,
     #[serde(rename = "commandcode")]
     CommandCode,
+    /// Invalid environment choice. Keep it distinct from Auto even without startup validation.
+    #[serde(skip_deserializing)]
+    Unavailable,
+    #[serde(untagged)]
+    Plugin(crate::model_provider::PluginId),
 }
 
 impl ProviderKind {
@@ -77,7 +84,13 @@ impl ProviderKind {
             Self::CliProxyApi => "cliproxyapi",
             Self::OpenCodeGo => "opencode_go",
             Self::CommandCode => "commandcode",
+            Self::Plugin(id) => id.as_str(),
+            Self::Unavailable => "unavailable",
         }
+    }
+
+    pub fn is_plugin(self) -> bool {
+        matches!(self, Self::Plugin(_) | Self::Unavailable)
     }
 
     pub fn is_auto(&self) -> bool {
@@ -133,13 +146,18 @@ impl Config {
             }
             return config;
         }
-        let kind = match crate::environment::var("MERCURY_PROVIDER_KIND").ok().flatten().as_deref() {
+        let Ok(requested) = crate::environment::var("MERCURY_PROVIDER_KIND") else {
+            return Self { kind: ProviderKind::Unavailable, ..Self::default() };
+        };
+        let kind = match requested.as_deref() {
             Some("cliproxyapi") => ProviderKind::CliProxyApi,
             Some("opencode_go") => ProviderKind::OpenCodeGo,
             Some("commandcode") => ProviderKind::CommandCode,
-            _ => ProviderKind::Auto,
+            None | Some("auto") => ProviderKind::Auto,
+            Some(id) => return Self::from_plugin_env(id),
         };
         let base_url = crate::environment::var("MERCURY_BASE_URL").ok().flatten().unwrap_or_else(|| match kind {
+            ProviderKind::Plugin(_) | ProviderKind::Unavailable => unreachable!(),
             ProviderKind::Auto => crate::portal::INFERENCE.into(),
             ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
             ProviderKind::OpenCodeGo => OPENCODE_GO.into(),
@@ -163,6 +181,7 @@ impl Config {
                 });
         }
         let default_model = match kind {
+            ProviderKind::Plugin(_) | ProviderKind::Unavailable => unreachable!(),
             ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo => "",
             ProviderKind::CommandCode => COMMANDCODE_DEFAULT_MODEL,
             ProviderKind::Auto if base_url.trim_end_matches('/') == OPENROUTER => DEFAULT_MODEL,
@@ -179,7 +198,31 @@ impl Config {
         }
     }
 
+    fn from_plugin_env(id: &str) -> Self {
+        let Ok(id) = crate::model_provider::PluginId::lookup(id) else {
+            return Self { kind: ProviderKind::Unavailable, ..Self::default() };
+        };
+        let plugin = id.provider();
+        let base_url = crate::environment::var("MERCURY_BASE_URL").unwrap_or(Some(String::new()))
+            .unwrap_or_else(|| plugin.base_url.into());
+        let key = if base_url == plugin.base_url {
+            crate::environment::var("MERCURY_API_KEY").unwrap_or(Some(String::new()))
+                .or_else(|| std::env::var(plugin.key_env).ok())
+        } else { None };
+        Self {
+            kind: ProviderKind::Plugin(id),
+            base_url,
+            model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_default(),
+            api_key: key.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let ProviderKind::Plugin(id) = self.kind {
+            let key = self.api_key.trim();
+            ensure!(!key.is_empty() && (id.provider().accepts_key)(key), "Enter a valid API key for {}. Subscription tokens are unsupported.", id.provider().name);
+        }
         if self.kind == ProviderKind::CliProxyApi && let Some(settings) = &self.cliproxyapi {
             settings.validate(&self.api_key)?;
         }
@@ -203,6 +246,8 @@ impl Config {
                     | "api.anthropic.com"
                     | "generativelanguage.googleapis.com"
                     | "api.martllm.com"
+                    | "api.haryai.com"
+                    | "api.trustedrouter.com"
             )
         ) {
             ensure!(
@@ -215,6 +260,11 @@ impl Config {
 
     pub(crate) fn validated_base_url(&self) -> Result<Url> {
         match self.kind {
+            ProviderKind::Plugin(id) => {
+                ensure!(self.base_url == id.provider().base_url, "Model provider endpoint is fixed");
+                validate_url(&self.base_url)
+            }
+            ProviderKind::Unavailable => bail!("Unavailable model provider. Check MERCURY_PROVIDER_KIND"),
             ProviderKind::Auto => validate_url(&self.base_url),
             ProviderKind::CliProxyApi => cliproxyapi::validate_url(&self.base_url),
             ProviderKind::OpenCodeGo => self.opencode_go_base(),
@@ -414,6 +464,14 @@ impl Config {
             // Native protocol routing is chosen per selected model in `Provider::build`.
             return self.commandcode_native_endpoint(None);
         }
+        if let ProviderKind::Plugin(id) = self.kind {
+            let protocol = match id.provider().wire {
+                crate::model_provider::Wire::Messages => Protocol::Anthropic,
+                crate::model_provider::Wire::ChatCompletions => Protocol::OpenAi,
+            };
+            url.set_path(&format!("{path}{}", protocol.path()));
+            return Ok((protocol, url));
+        }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
             url.set_path(&path);
@@ -469,6 +527,10 @@ fn is_codex_subscription_url(url: &Url) -> bool {
     url.host_str() == Some("chatgpt.com") && url.path().starts_with("/backend-api/codex")
 }
 
+fn is_trustedrouter(url: &Url) -> bool {
+    url.host_str() == Some("api.trustedrouter.com")
+}
+
 fn is_loopback(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -500,6 +562,8 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
             "/v1beta/openai" | "/v1beta/openai/chat/completions",
         ) => Some("GEMINI_API_KEY"),
         ("api.martllm.com", "/v1" | "/v1/chat/completions") => Some("MARTLLM_API_KEY"),
+        ("api.haryai.com", "/v1" | "/v1/chat/completions") => Some("HARYAI_API_KEY"),
+        ("api.trustedrouter.com", "/v1" | "/v1/chat/completions") => Some("TRUSTEDROUTER_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -553,15 +617,25 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         batch.begin(calls);
                     }
                     let mut value = json!({"role":"assistant","content":text});
+                    let same_route = continuation.as_ref().is_some_and(|saved| route == Some(saved.route.as_str()));
                     if let Some(saved) = continuation {
-                        let same_route = route == Some(saved.route.as_str());
                         if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
                         responses_reasoning::attach(&mut value, &saved.parts, same_route, current_turn);
                     }
                     if !calls.is_empty() {
-                        value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
+                        let extra_map = continuation
+                            .as_ref()
+                            .filter(|_| same_route)
+                            .map(|saved| &saved.call_extra_content);
+                        value["tool_calls"] = calls.iter().map(|call| {
+                            let mut entry = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+                            if let Some(extra) = extra_map.and_then(|map| map.get(&call.id)) {
+                                entry["extra_content"] = extra.clone();
+                            }
+                            entry
+                        }).collect();
                     }
                     messages.push(value);
                 }
@@ -744,9 +818,10 @@ struct Delta {
 }
 #[derive(Deserialize)]
 struct CallDelta {
-    index: usize,
+    index: Option<usize>,
     id: Option<String>,
     function: Option<FunctionDelta>,
+    extra_content: Option<Value>,
 }
 #[derive(Deserialize)]
 struct FunctionDelta {
@@ -768,12 +843,53 @@ struct OpenAiStream {
     reasoning_content: Option<String>,
     reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
+    call_extra_content: BTreeMap<usize, Value>,
+    last_call: Option<usize>,
+    has_indexed_call: bool,
     finish: Option<String>,
     content_bytes: usize,
     usage: Option<crate::usage::Usage>,
 }
 
 impl OpenAiStream {
+    fn accept_call(&mut self, part: CallDelta) -> Result<()> {
+        let index = match (part.index, part.id.as_deref().filter(|id| !id.is_empty())) {
+            (Some(index), _) => {
+                self.has_indexed_call = true;
+                index
+            }
+            (None, Some(id)) => {
+                self.calls.iter().find(|(_, call)| call.id == id)
+                    .map(|(idx, _)| *idx)
+                    .unwrap_or_else(|| self.calls.keys().next_back().map_or(0, |last| last + 1))
+            }
+            (None, None) => self.last_call.context("Tool call fragment has no preceding call")?,
+        };
+        ensure!(index < MAX_TOOL_CALLS, "Too many tool calls in one response");
+        self.last_call = Some(index);
+        let call = self.calls.entry(index).or_insert_with(empty_call);
+        if let Some(id) = part.id && call.id != id {
+            call.id.push_str(&id);
+        }
+        if let Some(function) = part.function {
+            if let Some(name) = function.name {
+                call.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                call.arguments.push_str(&arguments);
+            }
+        }
+        if let Some(extra) = part.extra_content {
+            let encoded = serde_json::to_string(&extra)?;
+            ensure!(
+                encoded.len() <= MAX_ARGUMENT_BYTES,
+                "Tool request exceeded the maximum size"
+            );
+            self.call_extra_content.insert(index, extra);
+        }
+        check_call_size(call)
+    }
+
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         if data.trim() == "[DONE]" {
             return Ok(true);
@@ -787,12 +903,12 @@ impl OpenAiStream {
         if let Some(usage) = chunk.usage.as_ref().and_then(crate::usage::Usage::chat) {
             self.usage = Some(usage);
         }
-        let field = if self.reasoning_field.is_empty() {
-            "reasoning_content"
-        } else {
-            self.reasoning_field.as_str()
-        };
         for choice in chunk.choices.into_iter().filter(|choice| choice.index == 0) {
+            let field = if self.reasoning_field.is_empty() {
+                "reasoning_content"
+            } else {
+                self.reasoning_field.as_str()
+            };
             if let Some(finish) = self.finish.as_ref() {
                 // Routers can send a usage/metadata frame with choice 0 after
                 // the final delta, before [DONE]. It must not change the reply.
@@ -817,23 +933,7 @@ impl OpenAiStream {
                 emit_text(&mut self.content_bytes, &text, emit)?;
             }
             for part in choice.delta.tool_calls.unwrap_or_default() {
-                ensure!(
-                    part.index < MAX_TOOL_CALLS,
-                    "Too many tool calls in one response"
-                );
-                let call = self.calls.entry(part.index).or_insert_with(empty_call);
-                if let Some(id) = part.id {
-                    call.id.push_str(&id);
-                }
-                if let Some(function) = part.function {
-                    if let Some(name) = function.name {
-                        call.name.push_str(&name);
-                    }
-                    if let Some(arguments) = function.arguments {
-                        call.arguments.push_str(&arguments);
-                    }
-                }
-                check_call_size(call)?;
+                self.accept_call(part)?;
             }
             if choice.finish_reason.is_some() {
                 self.finish = choice.finish_reason;
@@ -845,6 +945,8 @@ impl OpenAiStream {
     fn finish(self) -> Result<Vec<ToolCall>> {
         match self.finish.as_deref() {
             Some("stop") if self.calls.is_empty() && self.content_bytes > 0 => Ok(Vec::new()),
+            // AI Studio ends indexless calls with stop. Indexed calls still need tool_calls.
+            Some("stop") if !self.has_indexed_call && !self.calls.is_empty() => valid_calls(self.calls.into_values().collect()),
             Some("tool_calls") if !self.calls.is_empty() => {
                 valid_calls(self.calls.into_values().collect())
             }
@@ -1734,7 +1836,7 @@ pub(crate) fn test_clock(now: Arc<std::sync::atomic::AtomicI64>) -> Clock {
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
-    kind == ProviderKind::CliProxyApi || kind.is_opencode_go() || kind.is_commandcode()
+    !kind.is_auto()
 }
 
 impl Provider {
@@ -1891,6 +1993,7 @@ impl Provider {
 
     pub(crate) fn override_wire(mut self, wire: Option<cliproxyapi::Wire>) -> Result<Self> {
         if let Some(wire) = wire {
+            ensure!(!self.config.kind.is_plugin(), "Cannot override model provider protocol");
             self.set_protocol(wire.into())?;
         }
         Ok(self)
@@ -2466,6 +2569,9 @@ impl Provider {
             }
             request = request.header("x-title", "Mercury");
         }
+        if is_trustedrouter(endpoint) {
+            request = request.header("x-title", "Mercury");
+        }
         if self.config.kind.is_commandcode() && self.options.zdr {
             // ZDR is a per-request header, never a body field. Omitting it silently would hand
             // the user the weaker default retention posture.
@@ -2505,9 +2611,17 @@ impl Provider {
             if let Some(version) = version {
                 endpoint.query_pairs_mut().append_pair("client_version", version);
             }
+            // TrustedRouter publishes its catalog: ask for the text models and leave the key out.
+            let public = is_trustedrouter(&endpoint);
+            if public {
+                endpoint.query_pairs_mut().append_pair("output_modalities", "text");
+            }
             let request = self.client.get(endpoint.clone())
                 .header("accept", "application/json")
                 .timeout(Duration::from_secs(35));
+            if public {
+                return request;
+            }
             if self.config.kind == ProviderKind::CliProxyApi {
                 let key = self.config.api_key.trim();
                 if key.is_empty() { request } else { request.bearer_auth(key) }
@@ -2936,9 +3050,20 @@ impl Provider {
             }
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
-            let continuation = openai.reasoning_content.take().map(|reasoning_content| {
+            let call_extra_content: BTreeMap<String, Value> = std::mem::take(&mut openai.call_extra_content)
+                .into_iter()
+                .filter_map(|(idx, extra)| {
+                    let id = openai.calls.get(&idx)?.id.clone();
+                    (!id.is_empty()).then_some((id, extra))
+                })
+                .collect();
+            let reasoning_content = openai.reasoning_content.take();
+            let continuation = (reasoning_content.is_some() || !call_extra_content.is_empty()).then(|| {
                 crate::history::ProviderContinuation {
-                    route: scope.to_owned(), reasoning_content, parts: Vec::new(),
+                    route: scope.to_owned(),
+                    reasoning_content: reasoning_content.unwrap_or_default(),
+                    parts: Vec::new(),
+                    call_extra_content,
                 }
             });
             let truncated = openai.finish.as_deref() == Some("length");

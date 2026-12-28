@@ -24,6 +24,8 @@ use tempfile::NamedTempFile;
 pub enum Action {
     FocusComposer,
     Models,
+    ApprovePending,
+    DenyPending,
     NewTab, NextSession, PreviousSession, CloseTab, ReopenTab,
     NewSession,
     SearchSessions,
@@ -44,10 +46,12 @@ pub enum Action {
     FlipPanes,
     Shortcuts,
     Hud,
+    ZoomIn, ZoomOut, ZoomReset,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
     Composer,
+    Approval,
     Session,
     Navigation,
     View,
@@ -56,6 +60,7 @@ impl Category {
     fn label(self) -> &'static str {
         match self {
             Self::Composer => tr("Composer"),
+            Self::Approval => tr("Approval"),
             Self::Session => tr("Session"),
             Self::Navigation => tr("Navigation"),
             Self::View => tr("View"),
@@ -210,6 +215,24 @@ const ACTIONS: &[Spec] = &[
         View,
         &["mod+/"]
     ),
+    spec!(ZoomIn, "view.zoomIn", "Zoom in", View, &["mod+=", "mod+shift+="]),
+    spec!(ZoomOut, "view.zoomOut", "Zoom out", View, &["mod+-"]),
+    spec!(ZoomReset, "view.zoomReset", "Reset zoom", View, &["mod+0"]),
+    // Existing custom shortcuts win collisions with new approval defaults.
+    spec!(
+        ApprovePending,
+        "approval.allow",
+        "Allow pending tool call",
+        Approval,
+        &["mod+alt+enter"]
+    ),
+    spec!(
+        DenyPending,
+        "approval.deny",
+        "Deny pending tool call",
+        Approval,
+        &["mod+alt+backspace"]
+    ),
 ];
 
 #[derive(Clone)]
@@ -359,6 +382,8 @@ impl State {
             (Command::Artifacts, Action::Artifacts),
             (Command::OpenFolder, Action::OpenFolder),
             (Command::Models, Action::Models),
+            (Command::Decide(true), Action::ApprovePending),
+            (Command::Decide(false), Action::DenyPending),
             (Command::ToggleSidebar, Action::Sidebar),
             (Command::ToggleStatusbar, Action::ToggleStatusbar),
             (Command::ToggleHud, Action::Hud),
@@ -743,6 +768,7 @@ fn shortcut_search_matches_chinese_english_and_action_ids_but_displays_the_local
             (Language::Traditional, "設定", "開啟設定", "傳送訊息"),
         ] {
             activate(Some(language));
+            assert_eq!(Category::Approval.label(), if language == Language::Simplified { "审批" } else { "核准" });
             for query in [local, "OPEN SETTINGS", "nav.settings"] {
                 let _ = app.shortcuts.update(Message::Query(query.into()));
                 let labels = element_texts(view(&app));
@@ -796,6 +822,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     }
     for category in [
         Category::Composer,
+        Category::Approval,
         Category::Session,
         Category::Navigation,
         Category::View,
@@ -1062,4 +1089,104 @@ mod persistence_tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn zoom_shortcuts_step_the_ui_scale_and_stop_at_both_ends() {
+    use crate::interaction_tests::isolated_ui_test;
+    use iced::keyboard::{Key, Location, Modifiers, key::{Code, Physical}};
+    let press = |character: &str, code: Code, modifiers: Modifiers| keyboard::Event::KeyPressed {
+        key: Key::Character(character.into()),
+        modified_key: Key::Character(character.into()),
+        physical_key: Physical::Code(code),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let bindings = Bindings::default();
+    for (event, action) in [
+        (press("=", Code::Equal, Modifiers::COMMAND), Action::ZoomIn),
+        (press("+", Code::Equal, Modifiers::COMMAND | Modifiers::SHIFT), Action::ZoomIn),
+        (press("-", Code::Minus, Modifiers::COMMAND), Action::ZoomOut),
+        (press("0", Code::Digit0, Modifiers::COMMAND), Action::ZoomReset),
+    ] {
+        assert_eq!(bindings.action_for_event(&event, true), Some(action), "{event:?}");
+    }
+    for character in ["=", "-", "0"] {
+        let code = match character {
+            "=" => Code::Equal,
+            "-" => Code::Minus,
+            _ => Code::Digit0,
+        };
+        assert_eq!(
+            bindings.action_for_event(&press(character, code, Modifiers::empty()), true),
+            None,
+            "a plain {character} stays with the composer"
+        );
+    }
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let window = iced::window::Id::unique();
+        let _ = app.update(AppMessage::Appearance(crate::appearance::Action::UiScale(90)));
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 100);
+        let _ = app.dispatch_keyboard(press("+", Code::Equal, Modifiers::COMMAND | Modifiers::SHIFT), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 110);
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        let _ = app.dispatch_keyboard(press("=", Code::Equal, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 150);
+        let _ = app.dispatch_keyboard(press("-", Code::Minus, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 125, "zoom out steps down from 150");
+        let _ = app.dispatch_keyboard(press("0", Code::Digit0, Modifiers::COMMAND), iced::event::Status::Captured, window);
+        assert_eq!(app.appearance.preferences.ui_scale, 100, "reset returns to 100% from a larger scale");
+        // A shortcut bound to a bare key keeps working beside the composer and stays with a field that has focus.
+        app.shortcuts.set(Action::Hud, vec!["f8".into()]);
+        let f8 = keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::F8),
+            modified_key: Key::Named(keyboard::key::Named::F8),
+            physical_key: Physical::Code(Code::F8),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let _ = app.dispatch_keyboard(f8.clone(), iced::event::Status::Captured, window);
+        assert!(!app.hud.on, "a bare key typed in a focused field stays with the field");
+        let _ = app.dispatch_keyboard(f8, iced::event::Status::Ignored, window);
+        assert!(app.hud.on, "the same key outside a text field keeps its shortcut");
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn approval_shortcuts_are_listed_and_keep_composer_bindings_free() {
+    use iced::keyboard::{Key, Location, Modifiers, key::{Code, Named, Physical}};
+    let press = |named: Named, code: Code, modifiers: Modifiers| keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: Physical::Code(code),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let bindings = Bindings::default();
+    let approve = press(Named::Enter, Code::Enter, Modifiers::COMMAND | Modifiers::ALT);
+    let deny = press(Named::Backspace, Code::Backspace, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(bindings.action_for_event(&approve, true), Some(Action::ApprovePending));
+    assert_eq!(bindings.action_for_event(&deny, true), Some(Action::DenyPending));
+    for action in [Action::ApprovePending, Action::DenyPending] {
+        assert!(ACTIONS.iter().any(|spec| spec.action == action && spec.category == Category::Approval));
+    }
+    let palette = State::default().palette_bindings();
+    assert!(palette.contains(&(commands::Command::Decide(true), vec!["mod+alt+enter".into()])));
+    assert!(palette.contains(&(commands::Command::Decide(false), vec!["mod+alt+backspace".into()])));
+    let mut custom = bindings.clone();
+    custom.overrides.insert(spec_for(Action::ZoomReset).id.into(), vec!["mod+alt+enter".into()]);
+    assert_eq!(custom.action_for_event(&approve, true), Some(Action::ZoomReset));
+    // The composer keeps its own queue and resume chords.
+    assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND), true), None);
+    assert_eq!(bindings.action_for_event(&press(Named::Enter, Code::Enter, Modifiers::COMMAND | Modifiers::SHIFT), true), None);
 }

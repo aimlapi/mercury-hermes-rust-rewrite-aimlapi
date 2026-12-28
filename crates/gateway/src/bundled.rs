@@ -12,6 +12,14 @@ pub use mercury_gateway_core::capture_report_environment;
 #[cfg(feature = "signal-delivery")]
 pub use mercury_signal_plugin as signal_delivery;
 
+/// Install native providers before reading the first saved route or validating environment.
+pub fn register_model_providers() -> anyhow::Result<()> {
+    mercury_claude_api_plugin::register()
+}
+
+#[cfg(any(feature = "document", feature = "image-generation"))]
+mod media_plugins;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
@@ -46,53 +54,13 @@ fn configure_optional_plugins(config: &mut GatewayConfig) {
     config.plugin_tools.push(std::sync::Arc::new(mercury_computer_use_plugin::ComputerUse));
     #[cfg(feature = "image-generation")]
     {
-        fn read_image(
-            reply: &serde_json::Value,
-        ) -> Result<mercury_gateway_core::stock_plugins::ImagePluginOutput, String> {
-            mercury_image_plugin::image(reply).map(|image| match image {
-                mercury_image_plugin::Image::Inline(bytes) => {
-                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Inline(bytes)
-                }
-                mercury_image_plugin::Image::Link(link) => {
-                    mercury_gateway_core::stock_plugins::ImagePluginOutput::Link(link)
-                }
-            })
-        }
         config.image_plugin = Some(mercury_gateway_core::stock_plugins::ImageClient {
             request: mercury_image_plugin::request,
-            read: read_image,
+            read: media_plugins::read_image,
         });
     }
     #[cfg(not(any(feature = "optimization", feature = "a2a", feature = "image-generation", feature = "computer-use", feature = "moa")))]
     let _ = config;
-}
-
-#[cfg(feature = "document")]
-fn render_document(
-    pdf: &Path,
-    dir: &Path,
-    first_page: u32,
-    last_page: u32,
-    timeout: std::time::Duration,
-) -> Result<
-    Vec<mercury_gateway_core::stock_plugins::RenderedPage>,
-    mercury_gateway_core::stock_plugins::DocumentRenderError,
-> {
-    mercury_pdf_plugin::render(pdf, dir, first_page, last_page, timeout)
-        .map(|pages| {
-            pages
-                .into_iter()
-                .map(|page| mercury_gateway_core::stock_plugins::RenderedPage {
-                    page: page.page,
-                    path: page.path,
-                })
-                .collect()
-        })
-        .map_err(
-            |error| mercury_gateway_core::stock_plugins::DocumentRenderError {
-                message: error.message,
-            },
-        )
 }
 
 fn configure_document(config: &mut GatewayConfig) {
@@ -100,7 +68,7 @@ fn configure_document(config: &mut GatewayConfig) {
     {
         config.document_plugin = Some(mercury_gateway_core::stock_plugins::DocumentPlugin {
             available: mercury_pdf_plugin::available,
-            render: render_document,
+            render: media_plugins::render_document,
         });
     }
     #[cfg(not(feature = "document"))]
@@ -137,7 +105,7 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.pdf");
     assert!(
-        render_document(
+        media_plugins::render_document(
             &missing,
             dir.path(),
             1,
@@ -146,6 +114,13 @@ fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn bundled_provider_registration_exposes_the_paid_claude_adapter() {
+    register_model_providers().unwrap();
+    let id = mercury_engine::model_provider::PluginId::lookup("claude-api").unwrap();
+    assert_eq!(id.provider().base_url, mercury_engine::ANTHROPIC);
 }
 
 #[test]
@@ -178,6 +153,7 @@ fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
 
 impl Gateway {
     pub async fn start(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
+        register_model_providers()?;
         configure_stock_plugins(&mut config);
         mercury_gateway_core::Gateway::start(config).await
     }
@@ -188,6 +164,7 @@ pub struct GatewayHost(mercury_gateway_core::GatewayHost);
 
 impl GatewayHost {
     pub async fn bind(bind: SocketAddr) -> anyhow::Result<Self> {
+        register_model_providers()?;
         Ok(Self(mercury_gateway_core::GatewayHost::bind(bind).await?))
     }
 
@@ -248,6 +225,7 @@ pub mod owner {
     }
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
+        super::register_model_providers()?;
         #[cfg(feature = "openai-server")]
         let mut args = args.into_iter().peekable();
         #[cfg(feature = "openai-server")]
@@ -280,6 +258,7 @@ pub mod owner {
 
 /// Run a packaged gateway, reporting operator failures as JSON on stderr.
 pub fn run() -> anyhow::Result<ExitCode> {
+    register_model_providers()?;
     if let Some(code) = owner::dispatch_role() {
         std::process::exit(code);
     }
