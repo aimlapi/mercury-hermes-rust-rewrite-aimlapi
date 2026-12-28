@@ -483,8 +483,9 @@ async fn a_python_plugin_runs_in_the_built_in_python_with_its_hooks() {
     let reply = live[0].call("mcp_shout__shout_text", &serde_json::json!({"text": "hi"})).await.unwrap();
     assert_eq!(reply["content"][0]["text"], r#"{"text": "HI!"}"#);
     let call = |args: &str| crate::history::ToolCall { id: "c1".into(), name: "terminal".into(), arguments: args.into() };
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"cat secret.txt"}"#), None).await.as_deref(), Some("no secrets"));
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#), None).await, None);
+    let (notices, warn) = (&mut Default::default(), |text| panic!("{text}"));
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"cat secret.txt"}"#), None, notices, warn).await.as_deref(), Some("no secrets"));
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#), None, notices, warn).await, None);
     assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
     live[0].close().await;
 }
@@ -715,7 +716,7 @@ def register(ctx):
     let slow = tokio::spawn(async move { first[0].call("mcp_shout__slow", &serde_json::json!({})).await });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let call = crate::history::ToolCall { id: "c".into(), name: "terminal".into(), arguments: "{}".into() };
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut second, &call, None).await, None);
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut second, &call, None, &mut Default::default(), |text| panic!("{text}")).await, None);
     second[0].call("mcp_shout__open", &serde_json::json!({})).await.unwrap();
     assert_eq!(slow.await.unwrap().unwrap()["content"][0]["text"], "released");
     runtime.unload().await;

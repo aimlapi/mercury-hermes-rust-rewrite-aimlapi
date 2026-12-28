@@ -1,7 +1,7 @@
 //! MCP client for an explicitly configured tool server: Streamable HTTP, or a
 //! local stdio process (Agent Plugins v1 `"type": "stdio"` servers).
 use anyhow::{Context, Result, bail, ensure};
-use crate::{plugin_worker::Worker, plugins::PluginAdmission};
+use crate::{plugin_worker::Worker, plugins::{PluginAdmission, RefusedPlugin}};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -486,6 +486,20 @@ impl Mcp {
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
+
+    /// Whether the process of this embedded plugin ended by itself. An error from a live plugin is not that.
+    pub(crate) fn plugin_stopped(&self) -> bool {
+        matches!(&self.transport, Transport::Plugin { worker, .. } if worker.is_lost())
+    }
+
+    /// Take a stopped plugin out of this turn: its hooks are not asked and its tools do not run. The next turn has a
+    /// new connection.
+    pub(crate) fn turn_off(&mut self) -> Option<RefusedPlugin> {
+        self.hooks.clear();
+        self.tools.clear();
+        let Transport::Plugin { worker, .. } = &self.transport else { return None };
+        worker.stopped_plugin()
+    }
 
     pub(crate) fn is_embedded_tool(&self, name: &str) -> bool {
         matches!(self.transport, Transport::Plugin { context: Some(_), .. }) && self.contains(name)

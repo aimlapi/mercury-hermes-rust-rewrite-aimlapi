@@ -574,6 +574,9 @@ impl PluginAdmission {
     pub(crate) fn check(&self) -> Result<()> {
         self.current(true, true).map(|_| ())
     }
+    pub(crate) fn refused(&self, fault: super::Fault) -> super::RefusedPlugin {
+        super::RefusedPlugin::new(&self.plugin, fault)
+    }
     pub(super) fn check_configured(&self) -> Result<()> {
         self.current(false, true).map(|_| ())
     }

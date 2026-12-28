@@ -194,7 +194,7 @@ New service shapes come with B3.
 | Refused | Mercury does not run the plugin. It serves none of its tools, on any path |
 | Blocked | A loaded guard stops an individual call |
 
-**Decisions 2 and 3.** When an enabled plugin cannot load its guard, refuse that plugin and warn in chat that its checks are absent. Native tools and other plugins stay available. A guard that loaded and then rejects a call or raises an error still blocks that call.
+**Decisions 2 and 3.** When an enabled plugin cannot load its guard, refuse that plugin and warn in chat that its checks are absent. Native tools and other plugins stay available. A guard that loaded and then rejects a call or raises an error still blocks that call. If the plugin's process stops, that blocks one call. The plugin is then off for the rest of the turn, and the chat gets a warning.
 
 **What happens today (from the code, not observed):**
 
@@ -206,9 +206,10 @@ New service shapes come with B3.
 | Provenance check fails (drift, revoked, unapproved dependencies) | The plugin does not start. A warning in the chat, and one line on stderr | `eng/plugins/runtime.rs` |
 | A shared worker fails its admission check | No connection and no message | `eng/plugins/runtime.rs:517-519`, `eng/mcp.rs:225-227` |
 | The plugin tools setting is off | No plugin connection, so no hook | `eng/lib.rs:854` |
-| A loaded guard fails during a call | The call is blocked | `eng/plugin_hooks.rs:65-68` |
+| A loaded guard raises or returns an error during a call | The call is blocked | `eng/plugin_hooks.rs` |
+| The process of an embedded plugin exits, or is killed after it hangs | The call is blocked. For the rest of the turn the plugin's hooks are not asked and its tools do not run. Other tools run without its checks. An attended chat gets a warning. The next message starts the plugin again | `eng/plugin_hooks.rs`, `eng/plugin_worker.rs` |
 
-**Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source.
+**Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source. It also looks for `pre_tool_call` in the plugin's JSON files and in the Python code of its installed packages. It does not look there for the middleware names, because agent libraries use those words for other things.
 
 | Source of that knowledge | Gap |
 |---|---|

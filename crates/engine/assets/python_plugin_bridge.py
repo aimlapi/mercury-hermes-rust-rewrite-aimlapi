@@ -1,12 +1,13 @@
 """Serve one upstream Python plugin's tools over MCP stdio for the native desktop.
 
-Run with the installed upstream interpreter: ``python -I bridge.py <hermes-agent root> <plugin dir> [<packages dir>]``.
+Run with the installed upstream interpreter: ``python -I bridge.py <agent root> <plugin dir> [<packages dir>]``.
 The plugin is loaded by the upstream PluginManager (so its register(ctx), config and plugin-host
 isolation behave as in the Python agent) and the tools it registered are listed and dispatched
 through tools.registry. stdout carries the protocol; anything a plugin prints goes to stderr.
 """
 
 import ast
+import csv
 import json
 import os
 import re
@@ -35,8 +36,32 @@ def add_compatible_packages(directory):
 GUARDS = ("pre_tool_call", "tool_request", "tool_execution")
 # The same guards as the plugin SDK and the agent's constants name them.
 NAME = re.compile(rf"\b(?:{'|'.join(GUARDS)}|before_call|TOOL_(?:REQUEST|EXECUTION)_MIDDLEWARE)\b")
+# In a package or a JSON file only this name counts: agent libraries use words such as `tool_execution` for other things.
+HOOK = re.compile(r"\bpre_tool_call\b")
 TEST_FOLDERS = {"test", "tests", "bench"}
 TEST_FILE = re.compile(r"(?:test_.*|.*_test|conftest)\.py")
+
+
+def hook_like(texts):
+    """The texts that can be hook names, or a list of them: each word has an underscore. A sentence does not pass."""
+    return [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
+
+
+def json_names(source):
+    """The keys and strings that can be hook names. A file that does not parse is one text, as for Python code."""
+    try:
+        items = [json.loads(source)]
+    except (ValueError, RecursionError, MemoryError):
+        return [source.decode("utf-8", "replace")]
+    texts = []
+    for item in items:  # The list grows in the loop.
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            items += [*item, *item.values()]
+        elif isinstance(item, list):
+            items += item
+    return hook_like(texts)
 
 
 def code_names(source):
@@ -49,22 +74,61 @@ def code_names(source):
     standalone = {node.value for node in nodes if isinstance(node, ast.Expr)}
     texts = [node.value for node in nodes if isinstance(node, ast.Constant)
              and isinstance(node.value, str) and node not in standalone]
-    names = [text for text in texts if all("_" in word for word in re.split(r"[\s,;|]+", text.strip(" ,;|")))]
+    names = hook_like(texts)
     names += [node.attr for node in nodes if isinstance(node, ast.Attribute)]
     return names + [node.name for node in nodes if isinstance(node, ast.alias)]
 
 
-def names_guard(manifest, directory):
+def agent_files(packages):
+    """The files of the agent's own package, from the record that pip wrote. They name the hook because they run it."""
+    for record in Path(packages).glob("*.dist-info/RECORD"):
+        name = record.parent.name.partition("-")[0]
+        if re.sub(r"[-_.]+", "-", name).lower() == "hermes-agent":
+            with record.open(encoding="utf-8", newline="") as rows:
+                yield from (os.path.normpath(os.path.join(packages, row[0])) for row in csv.reader(rows) if row)
+
+
+def sources(folder, suffix, skipped=frozenset()):
+    """The files of this kind that are not tests. `os.walk` reads a large packages folder faster than `rglob`."""
+    def fail(error):
+        if isinstance(error, FileNotFoundError) and Path(error.filename) == Path(folder):
+            return  # An optional packages directory need not exist.
+        raise error
+
+    for path, folders, files in os.walk(folder, onerror=fail):
+        folders[:] = set(folders) - TEST_FOLDERS
+        for name in files:
+            file = os.path.join(path, name)
+            if not name.endswith(suffix) or TEST_FILE.fullmatch(name) or skipped and os.path.normpath(file) in skipped:
+                continue
+            if os.path.isfile(file):
+                yield Path(file).read_bytes()
+
+
+def has_guard(manifest, directory, packages=()):
+    """Whether the plugin names a guard. A file that cannot be read can hold one, so it counts as a guard."""
+    try:
+        return names_guard(manifest, directory, packages)
+    except OSError:
+        return True
+
+
+def names_guard(manifest, directory, packages=()):
     """Whether the plugin names a guard. It can fail to register one and hide that, so its tables are not enough."""
     declared = [getattr(manifest, field, None) for field in ("provides_hooks", "provides_middleware")]
     if NAME.search(json.dumps(declared, default=str)):
         return True
-    for file in Path(directory).rglob("*.py"):
-        folders = file.relative_to(directory).parts[:-1]
-        if TEST_FOLDERS.intersection(folders) or TEST_FILE.fullmatch(file.name) or not file.is_file():
-            continue
-        if any(map(NAME.search, code_names(file.read_bytes()))):
+    for source in sources(directory, ".py"):
+        if any(map(NAME.search, code_names(source))):
             return True
+    # A string escape can encode part of a hook name. JSON can also use UTF-16 or UTF-32.
+    encoded = re.compile(rb"\\[uUxN0-7]|\x00")
+    others = [(directory, ".json", json_names, frozenset())]
+    others += [(folder, ".py", code_names, frozenset(agent_files(folder))) for folder in packages]
+    for folder, suffix, names, skipped in others:
+        for source in sources(folder, suffix, skipped):
+            if (b"pre_tool_call" in source or encoded.search(source)) and any(map(HOOK.search, names(source))):
+                return True
     return False
 
 
@@ -88,7 +152,7 @@ def main() -> int:
     if not manifests:
         print(f"No plugin.yaml in {plugin_dir}", file=sys.stderr)
         return 2
-    if names_guard(manifests[0], plugin_dir):
+    if has_guard(manifests[0], plugin_dir, sys.argv[3:4]):
         print("The plugin has a guard for tool calls, and this bridge cannot run it", file=sys.stderr)
         return 4
     manager._load_plugin(manifests[0])
