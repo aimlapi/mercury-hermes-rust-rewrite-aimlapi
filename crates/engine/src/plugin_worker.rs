@@ -2,7 +2,7 @@
 use crate::{inference::ProviderRoute, mcp::Stdio, plugin_inference, plugins::{Fault, PluginAdmission, RefusedPlugin}};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, sync::{Arc, OnceLock}, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, watch},
@@ -35,11 +35,29 @@ impl std::fmt::Display for StalePackages {
 
 impl std::error::Error for StalePackages {}
 
+/// The host's code for a plugin that is off because of its check of tool calls (`python-host/src/wire.rs`).
+const GUARD_OFF_ERROR: i64 = -32011;
+
+/// The check of tool calls of this plugin cannot run, or the plugin did not load and can have one. No tool of the plugin
+/// may run without it, also not in an installed agent.
+#[derive(Debug)]
+pub(crate) struct GuardOff(String);
+
+impl std::fmt::Display for GuardOff {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GuardOff {}
+
 /// A host's error reply. Only its code, never its text, selects the refusal.
 fn host_error(error: &Value) -> anyhow::Error {
     let message = error["message"].as_str().unwrap_or("Plugin request failed").to_owned();
     if error["code"] == STALE_PACKAGES_ERROR {
         StalePackages(message).into()
+    } else if error["code"] == GUARD_OFF_ERROR {
+        GuardOff(message).into()
     } else {
         anyhow::Error::msg(message)
     }
@@ -67,6 +85,8 @@ pub(crate) struct Worker {
     lost: CancellationToken,
     exited: watch::Receiver<Option<std::result::Result<(), String>>>,
     admission: Option<WorkerAdmission>,
+    /// Why the host serves nothing more: the plugin's check of tool calls cannot run. All chats of the worker share it.
+    guard_off: Arc<OnceLock<String>>,
 }
 
 #[derive(Clone)]
@@ -191,7 +211,7 @@ impl Worker {
             let result = exit_result.map_err(|error| format!("{error:#}"));
             let _ = exit.send(Some(result));
         });
-        Ok(Self { requests, stop, lost, exited, admission })
+        Ok(Self { requests, stop, lost, exited, admission, guard_off: Arc::default() })
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -204,9 +224,13 @@ impl Worker {
         self.lost.is_cancelled()
     }
 
+    pub(crate) fn guard_off(&self) -> Option<&str> {
+        self.guard_off.get().map(String::as_str)
+    }
+
     /// The plugin of this worker, for the chat warning.
-    pub(crate) fn stopped_plugin(&self) -> Option<RefusedPlugin> {
-        self.admission.as_ref().map(|admission| admission.plugin.refused(Fault::Stopped))
+    pub(crate) fn refused(&self, fault: Fault) -> Option<RefusedPlugin> {
+        self.admission.as_ref().map(|admission| admission.plugin.refused(fault))
     }
 
     pub(crate) fn stop(&self) {
@@ -259,7 +283,11 @@ impl Worker {
             // The exchange drops the replies a moment before it is known why it ended.
             self.stop.cancelled().await;
         }
-        answer?
+        let result = answer?;
+        if let Some(GuardOff(reason)) = result.as_ref().err().and_then(|error| error.downcast_ref()) {
+            self.guard_off.get_or_init(|| reason.clone());
+        }
+        result
     }
 }
 
@@ -514,7 +542,7 @@ mod tests {
         let (mut plugin_output, engine_output) = tokio::io::duplex(65536);
         let (requests,inbox) = mpsc::channel(MAX_REQUESTS);
         let (exit,exited) = watch::channel(None);
-        let worker = Worker { requests, stop:CancellationToken::new(), lost:CancellationToken::new(), exited, admission: None };
+        let worker = Worker { requests, stop:CancellationToken::new(), lost:CancellationToken::new(), exited, admission: None, guard_off: Arc::default() };
         let stop = worker.stop.clone();
         let directory = home.path().to_owned();
         let default = config("profile-default");
@@ -613,6 +641,16 @@ mod tests {
         assert_eq!(abandoned(&mut pending), [1]);
         assert!(abandoned(&mut pending).is_empty(), "told once");
         assert!(stuck(&mut pending, now + REQUEST_TIMEOUT * 3));
+    }
+
+    #[test]
+    fn the_code_of_a_host_error_selects_what_the_engine_does() {
+        let error = |code: i64| host_error(&json!({"code": code, "message": "reason"}));
+        for (code, stale, guard_off) in [(STALE_PACKAGES_ERROR, true, false), (GUARD_OFF_ERROR, false, true), (-32000, false, false)] {
+            let error = error(code);
+            assert_eq!((error.is::<StalePackages>(), error.is::<GuardOff>()), (stale, guard_off), "{code}");
+            assert_eq!(error.to_string(), "reason");
+        }
     }
 
     #[tokio::test]

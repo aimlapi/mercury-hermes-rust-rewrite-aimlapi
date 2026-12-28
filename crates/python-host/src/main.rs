@@ -18,6 +18,7 @@ use std::ffi::CString;
 use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
+mod sdk;
 mod wire;
 
 const HOST: &str = include_str!("host.py");
@@ -124,6 +125,7 @@ fn helper(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
         c"mercury_registration_compat.py",
         c"mercury_registration_compat",
     )?;
+    sdk::install(py)?;
     let code = CString::new(HOST).expect("host.py has no NUL");
     PyModule::from_code(py, &code, c"mercury_python_host.py", c"mercury_python_host")
 }
@@ -360,7 +362,7 @@ fn serve(plugin_dir: &Path, packages: Option<PathBuf>) -> i32 {
     let home = std::env::var("HERMES_HOME").ok().filter(|value| !value.is_empty());
     let wire = Arc::new(wire::Wire::default());
     let (incoming, cancelled) = wire.read_requests(mcp_stdin);
-    let host = Python::attach(|py| -> PyResult<(Py<PyAny>, bool)> {
+    let host = Python::attach(|py| -> PyResult<(Py<PyAny>, bool, bool)> {
         let helper = helper(py)?;
         let compat = if home.is_some() {
             let code = CString::new(COMPAT).expect("compat.py has no NUL");
@@ -376,11 +378,13 @@ fn serve(plugin_dir: &Path, packages: Option<PathBuf>) -> i32 {
             plugin_dir.to_string_lossy(), name, packages, home, compat, service, env!("CARGO_PKG_VERSION"),
         ))?;
         let stale_packages = host.getattr("refused_packages")?.extract::<bool>()?;
-        Ok((host.unbind(), stale_packages))
+        let guard_off = host.getattr("guard_off")?.extract::<bool>()?;
+        Ok((host.unbind(), stale_packages, guard_off))
     });
     let host = match host {
-        Ok((host, stale_packages)) => {
+        Ok((host, stale_packages, guard_off)) => {
             wire.refuse_stale_packages(stale_packages);
+            wire.report_guard_off(guard_off);
             host
         }
         Err(error) => {
