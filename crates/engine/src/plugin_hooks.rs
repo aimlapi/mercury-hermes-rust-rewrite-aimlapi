@@ -75,7 +75,15 @@ pub(crate) async fn pre_tool_call(
             server.hook("pre_tool_call", params).await
         };
         let results = match answer {
-            Ok(results) => results,
+            Ok(results) => {
+                // An explicit block can be the last answer from a guard that just went off.
+                if server.guard_off()
+                    && let Some(text) = server.turn_off(Fault::GuardOff).and_then(|plugin| notices.stopped(&plugin))
+                {
+                    warn(text);
+                }
+                results
+            }
             Err(error) if server.plugin_stopped() || error.is::<GuardOff>() => {
                 let guard_off = error.is::<GuardOff>();
                 let fault = if guard_off { Fault::GuardOff } else { Fault::Stopped };

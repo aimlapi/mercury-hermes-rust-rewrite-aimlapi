@@ -37,6 +37,7 @@ impl std::error::Error for StalePackages {}
 
 /// The host's code for a plugin that is off because of its check of tool calls (`python-host/src/wire.rs`).
 const GUARD_OFF_ERROR: i64 = -32011;
+const HOOK_METHOD: &str = "hermes/hook";
 
 /// The check of tool calls of this plugin cannot run, or the plugin did not load and can have one. No tool of the plugin
 /// may run without it, also not in an installed agent.
@@ -286,6 +287,11 @@ impl Worker {
         let result = answer?;
         if let Some(GuardOff(reason)) = result.as_ref().err().and_then(|error| error.downcast_ref()) {
             self.guard_off.get_or_init(|| reason.clone());
+        } else if method == HOOK_METHOD
+            && let Ok(reply) = &result
+            && let Some(reason) = reply["guard_off"].as_str()
+        {
+            self.guard_off.get_or_init(|| reason.to_owned());
         }
         result
     }
@@ -355,7 +361,7 @@ async fn exchange(
                 }
                 let tool = crate::mcp::is_tool_method(&request.method);
                 let effect = tool
-                    || request.method == "hermes/hook"
+                    || request.method == HOOK_METHOD
                     || (request.method == "hermes/memory.call" && frame["params"]["method"] == "handle_tool_call");
                 let hosted_reply = HostedReply(if effect { request.hosted_lease.clone() } else { None });
                 pending.insert(next_id, Pending {

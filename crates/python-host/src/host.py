@@ -578,6 +578,9 @@ class PluginHost(RegistrationBoundary):
         # After a missed part, only a "block" is an answer to rely on.
         if not any(map(_blocks, answer["results"])):
             self._refuse_when_off()
+        elif (fault := check_fault()) is not None:
+            # Keep the explicit block and notify this chat even if there is no next call.
+            answer["guard_off"] = fault
         return answer
 
     def _refuse_when_off(self):

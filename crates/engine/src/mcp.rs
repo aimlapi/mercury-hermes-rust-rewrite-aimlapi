@@ -492,6 +492,10 @@ impl Mcp {
         matches!(&self.transport, Transport::Plugin { worker, .. } if worker.is_lost())
     }
 
+    pub(crate) fn guard_off(&self) -> bool {
+        matches!(&self.transport, Transport::Plugin { worker, .. } if worker.guard_off().is_some())
+    }
+
     /// Take a plugin out of this turn: its hooks are not asked and its tools do not run. The next turn has a new
     /// connection.
     pub(crate) fn turn_off(&mut self, fault: Fault) -> Option<RefusedPlugin> {

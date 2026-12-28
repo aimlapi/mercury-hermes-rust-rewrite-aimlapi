@@ -655,6 +655,25 @@ impl Checked {
     }
 }
 
+#[tokio::test]
+async fn a_guard_that_misses_a_part_and_blocks_the_only_call_warns_in_that_turn() {
+    let check = format!("try: from {SDK} import CliArgument\n    except ImportError: pass\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}");
+    let profile = Checked::new(&check).await;
+    let mut chat = profile.open("once");
+    let read = ("read_file", json!({"path": "note.txt"}));
+    let (warnings, _, results) = profile.turn(&mut chat, &[read], false).await;
+    assert!(results[0].contains("KIT BLOCKED"), "{results:?}");
+    assert_eq!(warnings, [Checked::OFF]);
+    assert_eq!(chat.take_plugin_warning(true).as_deref(), Some(Checked::OFF));
+    // The existing chat pins its tool list, but a pinned name cannot run the disabled tool.
+    let (again, _, results) = profile.turn(&mut chat, &[("mcp_kit__act", json!({}))], false).await;
+    assert!(again.is_empty());
+    assert!(results[0].contains("Tool is unavailable for this turn"), "{results:?}");
+    let (other, offered, _) = profile.turn(&mut profile.open("other"), &[], false).await;
+    assert_eq!(other, [Checked::OFF]);
+    assert_eq!(offered, [false, true]);
+}
+
 /// A loaded check asks for a part that Mercury does not offer. Only its own plugin goes off, and the chat hears of it.
 /// Mercury's tools run on, and `other` keeps its tool and its check.
 #[tokio::test]
@@ -668,7 +687,7 @@ async fn a_check_that_misses_a_part_turns_off_only_its_own_plugin() {
         (hide.clone(), read.clone(), Checked::READ, gone),
         (format!("from {SDK} import CliArgument"), read.clone(), Checked::READ, gone),
         (hide.clone(), secret, "OTHER BLOCKED", gone),
-        (format!("{hide}\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}"), read, "KIT BLOCKED", blocked),
+        (format!("{hide}\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}"), read, "KIT BLOCKED", gone),
         (hide, own, blocked, gone),
     ] {
         let profile = Checked::new(&check).await;

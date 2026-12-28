@@ -739,6 +739,9 @@ fn a_block_counts_also_when_the_check_missed_a_part() {
         let blocked = first["action"] == "block" || first["decision"] == "block";
         assert_eq!(blocked, blocks, "{guard}\n{rest}: {}", replies[0]);
         assert_eq!(replies[0]["error"].is_null(), blocks, "{guard}: {}", replies[0]);
+        if blocks {
+            assert!(replies[0]["result"]["guard_off"].as_str().unwrap().contains("CliArgument"));
+        }
         assert_eq!(replies[1]["error"]["message"], OFF, "{guard}: {}", replies[1]);
     }
 }
