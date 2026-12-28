@@ -90,7 +90,12 @@ def agent_files(packages):
 
 def sources(folder, suffix, skipped=frozenset()):
     """The files of this kind that are not tests. `os.walk` reads a large packages folder faster than `rglob`."""
-    for path, folders, files in os.walk(folder):
+    def fail(error):
+        if isinstance(error, FileNotFoundError) and Path(error.filename) == Path(folder):
+            return  # An optional packages directory need not exist.
+        raise error
+
+    for path, folders, files in os.walk(folder, onerror=fail):
         folders[:] = set(folders) - TEST_FOLDERS
         for name in files:
             file = os.path.join(path, name)
@@ -116,12 +121,13 @@ def names_guard(manifest, directory, packages=()):
     for source in sources(directory, ".py"):
         if any(map(NAME.search, code_names(source))):
             return True
-    # The bridge can start in each turn, so it parses only the files that have the word.
+    # A string escape can encode part of a hook name. JSON can also use UTF-16 or UTF-32.
+    encoded = re.compile(rb"\\[uUxN0-7]|\x00")
     others = [(directory, ".json", json_names, frozenset())]
     others += [(folder, ".py", code_names, frozenset(agent_files(folder))) for folder in packages]
     for folder, suffix, names, skipped in others:
         for source in sources(folder, suffix, skipped):
-            if b"pre_tool_call" in source and any(map(HOOK.search, names(source))):
+            if (b"pre_tool_call" in source or encoded.search(source)) and any(map(HOOK.search, names(source))):
                 return True
     return False
 

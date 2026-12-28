@@ -458,12 +458,18 @@ async fn bridge_refuses(files: &[(&str, &str)], unreadable: Option<&str>) -> boo
             assert!(fs::read(&file).is_err(), "this test cannot run as root");
         }
     }
+    if unreadable == Some("kit/data") {
+        fs::set_permissions(plugins.join("kit/data"), fs::Permissions::from_mode(0o000)).unwrap();
+    }
     let bridge = fixture.path().join("bridge.py");
     fs::write(&bridge, super::BRIDGE).unwrap();
     let run = tokio::process::Command::new(python).args(["-I", "-B"])
         .args([&bridge, &agent, &plugins.join("kit"), &fixture.path().join("packages")])
         .stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     let output = tokio::time::timeout(std::time::Duration::from_secs(20), run).await.expect("the bridge hangs").unwrap();
+    if unreadable == Some("kit/data") {
+        fs::set_permissions(plugins.join("kit/data"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let error = String::from_utf8_lossy(&output.stderr);
     match output.status.code() {
         Some(0) => false,
@@ -495,6 +501,8 @@ async fn the_bridge_reads_a_large_broken_json_file_quickly() {
     let broken = |word: &str| format!("[\"{word}\", \"{quotes}\n");
     assert!(bridge_refuses(&[("kit/notes.json", &broken("pre_tool_call"))], None).await);
     assert!(!bridge_refuses(&[("kit/notes.json", &broken("post_tool_call"))], None).await);
+    assert!(bridge_refuses(&[("kit/names.json", r#"["pre\u005ftool_call"]"#)], None).await);
+    assert!(bridge_refuses(&[("packages/kit.py", r#"NAME = "pre\x5ftool_call""#)], None).await);
     let deep = format!("{}\"pre_tool_call\"{}", "[".repeat(200_000), "]".repeat(200_000));
     assert!(bridge_refuses(&[("kit/notes.json", &deep)], None).await, "nested too deep to parse");
     assert!(bridge_refuses(&[("kit/notes.json", r#"{"on": [{"pre_tool_call": 1}]}"#)], None).await, "a key");
@@ -507,6 +515,7 @@ async fn the_bridge_reads_a_large_broken_json_file_quickly() {
 async fn the_bridge_counts_a_file_that_it_cannot_read_as_a_guard() {
     let files = ["packages/lib/secret.py", "kit/data/cache.json", "kit/more.py"].map(|file| (file, "{}"));
     assert!(!bridge_refuses(&files, None).await, "they are harmless");
+    assert!(bridge_refuses(&files, Some("kit/data")).await);
     for (file, _) in files {
         assert!(bridge_refuses(&files, Some(file)).await, "{file}");
     }
