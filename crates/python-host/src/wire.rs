@@ -15,6 +15,10 @@ const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// The error code of a host that refused its plugin's packages as built for another Python. The
 /// engine reads it (`plugin_worker.rs`), so the answer does not depend on any error text.
 const STALE_PACKAGES_ERROR: i64 = -32010;
+/// The error code of a host whose plugin is off because of its check of tool calls. The check asked for a part that it did
+/// not get, or the plugin did not load, and the host saw its check or a request for the SDK. The engine then runs no tool
+/// of the plugin, and it does not ask an installed agent, which would run the tools without a check.
+const GUARD_OFF_ERROR: i64 = -32011;
 type Reply = Result<Value, String>;
 type Cancel = Box<dyn FnOnce() + Send>;
 
@@ -66,12 +70,18 @@ pub struct Wire {
     pending: Mutex<Pending>,
     tools: Mutex<BTreeMap<String, ToolState>>,
     stale_packages: AtomicBool,
+    guard_off: AtomicBool,
 }
 
 impl Wire {
     /// When true, every error reply from now on carries the refusal's code.
     pub fn refuse_stale_packages(&self, refused: bool) {
         self.stale_packages.store(refused, Ordering::Relaxed);
+    }
+
+    /// When true, every error reply from now on says that the plugin has, or can have, a check of tool calls.
+    pub fn report_guard_off(&self, guard_off: bool) {
+        self.guard_off.store(guard_off, Ordering::Relaxed);
     }
 
     /// Requests, and cancellation callbacks to run outside the read pump.
@@ -206,7 +216,13 @@ impl Wire {
     }
 
     pub fn reply(&self, id: &Value, result: Reply) -> std::io::Result<()> {
-        let code = if self.stale_packages.load(Ordering::Relaxed) { STALE_PACKAGES_ERROR } else { -32000 };
+        let code = if self.stale_packages.load(Ordering::Relaxed) {
+            STALE_PACKAGES_ERROR
+        } else if self.guard_off.load(Ordering::Relaxed) || crate::sdk::check_fault().is_some() {
+            GUARD_OFF_ERROR
+        } else {
+            -32000
+        };
         let message = match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(message) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),

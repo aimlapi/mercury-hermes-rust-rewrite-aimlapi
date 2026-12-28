@@ -4,13 +4,16 @@
 //!   `{"decision": "block", "reason"}` shape) stops the call. An embedded plugin may also
 //!   require a fresh approval for its own tool with `{"action": "approve", "message": ...}`.
 //!   A hook server that fails blocks the call. When the process of an embedded plugin stopped, it blocks one call:
-//!   the plugin is then off for the rest of the turn, and the chat hears of it.
+//!   the plugin is then off for the rest of the turn, and the chat hears of it. The same holds for a check that asked
+//!   for an SDK part that Mercury does not have, but only a call of the plugin's own tool is blocked then, and the
+//!   plugin stays off after the turn.
 //! - `transform_tool_result(tool_name, args, result, tool_call_id)`: the first string returned
 //!   replaces the result.
 //! - `post_tool_call(tool_name, args, result, tool_call_id)`: observer; returns are ignored.
 use crate::history::ToolCall;
 use crate::mcp::Mcp;
-use crate::plugins::RefusalNotices;
+use crate::plugin_worker::GuardOff;
+use crate::plugins::{Fault, RefusalNotices};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
@@ -51,7 +54,7 @@ fn kwargs(call: &ToolCall, result: Option<&Value>) -> Value {
     kwargs
 }
 
-/// The block message, if a plugin blocks this call. `warn` gets the text for the chat when a plugin's process stopped.
+/// The block message, if a plugin blocks this call. `warn` gets the text for the chat when a plugin goes off.
 pub(crate) async fn pre_tool_call(
     servers: &mut [Mcp], call: &ToolCall, mut request: Option<&mut ToolRequest>,
     notices: &mut RefusalNotices, warn: impl Fn(String),
@@ -72,10 +75,25 @@ pub(crate) async fn pre_tool_call(
             server.hook("pre_tool_call", params).await
         };
         let results = match answer {
-            Ok(results) => results,
-            Err(_) if server.plugin_stopped() => {
-                if let Some(text) = server.turn_off().and_then(|plugin| notices.stopped(&plugin)) {
+            Ok(results) => {
+                // An explicit block can be the last answer from a guard that just went off.
+                if server.guard_off()
+                    && let Some(text) = server.turn_off(Fault::GuardOff).and_then(|plugin| notices.stopped(&plugin))
+                {
                     warn(text);
+                }
+                results
+            }
+            Err(error) if server.plugin_stopped() || error.is::<GuardOff>() => {
+                let guard_off = error.is::<GuardOff>();
+                let fault = if guard_off { Fault::GuardOff } else { Fault::Stopped };
+                if let Some(text) = server.turn_off(fault).and_then(|plugin| notices.stopped(&plugin)) {
+                    warn(text);
+                }
+                if guard_off && own_tool {
+                    return Some(format!("The call was blocked: {error:#}"));
+                } else if guard_off {
+                    continue;
                 }
                 return Some("The process of a plugin stopped before it could check this call, so the call was blocked. \
                     The plugin's tools and checks are off for the rest of this turn.".into());

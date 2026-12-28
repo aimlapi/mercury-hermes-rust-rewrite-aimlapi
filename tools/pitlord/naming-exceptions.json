@@ -478,5 +478,12 @@
   {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/engine/src/plugins/refusal_tests.rs", "literal": "hermes_bootstrap", "count": 1, "reason": "Modules that the bridge imports from an installed upstream agent", "remove_when": "Mercury stops using an installed upstream agent"},
-  {"path": "crates/engine/src/plugins/refusal_tests.rs", "literal": "hermes_cli", "count": 1, "reason": "Modules that the bridge imports from an installed upstream agent", "remove_when": "Mercury stops using an installed upstream agent"}
+  {"path": "crates/engine/src/plugins/refusal_tests.rs", "literal": "hermes_cli", "count": 1, "reason": "Modules that the bridge imports from an installed upstream agent", "remove_when": "Mercury stops using an installed upstream agent"},
+  {"path": "crates/python-host/src/sdk.rs", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"},
+  {"path": "crates/python-host/src/sdk/surface.json", "literal": "hermes_cli", "count": 8, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"},
+  {"path": "crates/python-host/src/sdk/tools.py", "literal": "supplied by Hermes", "count": 1, "reason": "Unchanged upstream SDK file", "remove_when": "The host stops using the upstream file"},
+  {"path": "crates/python-host/tests/sdk.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/tests/sdk.rs", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"},
+  {"path": "crates/python-host/tests/sdk.rs", "literal": "hermes/hook", "count": 1, "reason": "Methods of the plugin host protocol", "remove_when": "The plugin host protocol gets other names"},
+  {"path": "crates/engine/src/plugins/refusal_tests.rs", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"}
 ]

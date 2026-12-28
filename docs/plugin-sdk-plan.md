@@ -208,6 +208,7 @@ New service shapes come with B3.
 | The plugin tools setting is off | No plugin connection, so no hook | `eng/lib.rs:854` |
 | A loaded guard raises or returns an error during a call | The call is blocked | `eng/plugin_hooks.rs` |
 | The process of an embedded plugin exits, or is killed after it hangs | The call is blocked. For the rest of the turn the plugin's hooks are not asked and its tools do not run. Other tools run without its checks. An attended chat gets a warning. The next message starts the plugin again | `eng/plugin_hooks.rs`, `eng/plugin_worker.rs` |
+| A loaded guard asks for an SDK part that Mercury does not have | The plugin is off until it starts again, with a warning in the chat. A call of its own tool is blocked. Native tools and other plugins stay available | `py/host.py`, `eng/plugin_hooks.rs` |
 
 **Detecting a guard.** Check for a `pre_tool_call` hook or `tool_request` or `tool_execution` middleware. A failed load can leave no registered hooks, so the bridge also checks the manifest and Python source. It also looks for `pre_tool_call` in the plugin's JSON files and in the Python code of its installed packages. It does not look there for the middleware names, because agent libraries use those words for other things.
 
@@ -229,7 +230,7 @@ Caution: a legacy guard plugin that runs through the bridge today will stop. Thi
 
 | Part | Item | Host | Desktop/dashboard | State |
 |---|---|---|---|---|
-| Load an unchanged SDK plugin | B2b, C1 | not started | not started | B2a prototype in progress |
+| Load an unchanged SDK plugin | B2b, C1 | imports only | not started | B2b supplies the imports, C1 is open |
 | Tool, setup, cleanup, cancellation | C2 | not started | not started | open |
 | Guard (`tool.before_call`) | F1 | not started | not started | open |
 | Disable the affected plugin’s tools when its guard cannot load | C4 | bridge refusal and chat warning | not started | legacy host follow-up open |

@@ -1,7 +1,7 @@
 //! MCP client for an explicitly configured tool server: Streamable HTTP, or a
 //! local stdio process (Agent Plugins v1 `"type": "stdio"` servers).
 use anyhow::{Context, Result, bail, ensure};
-use crate::{plugin_worker::Worker, plugins::{PluginAdmission, RefusedPlugin}};
+use crate::{plugin_worker::Worker, plugins::{Fault, PluginAdmission, RefusedPlugin}};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -492,13 +492,17 @@ impl Mcp {
         matches!(&self.transport, Transport::Plugin { worker, .. } if worker.is_lost())
     }
 
-    /// Take a stopped plugin out of this turn: its hooks are not asked and its tools do not run. The next turn has a
-    /// new connection.
-    pub(crate) fn turn_off(&mut self) -> Option<RefusedPlugin> {
+    pub(crate) fn guard_off(&self) -> bool {
+        matches!(&self.transport, Transport::Plugin { worker, .. } if worker.guard_off().is_some())
+    }
+
+    /// Take a plugin out of this turn: its hooks are not asked and its tools do not run. The next turn has a new
+    /// connection.
+    pub(crate) fn turn_off(&mut self, fault: Fault) -> Option<RefusedPlugin> {
         self.hooks.clear();
         self.tools.clear();
         let Transport::Plugin { worker, .. } = &self.transport else { return None };
-        worker.stopped_plugin()
+        worker.refused(fault)
     }
 
     pub(crate) fn is_embedded_tool(&self, name: &str) -> bool {

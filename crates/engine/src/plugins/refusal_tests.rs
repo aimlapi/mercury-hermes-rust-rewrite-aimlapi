@@ -7,6 +7,8 @@ use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
 use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
+/// The package that a plugin of the upstream SDK imports.
+const SDK: &str = "hermes_sdk";
 /// Fails in the built-in Python for an ordinary reason.
 const BROKEN: &str = "def register(ctx):\n    raise RuntimeError('boom')\n";
 /// Fails the same way, with the words of the refusal as its error text.
@@ -55,13 +57,18 @@ fn bridge_interpreter(folder: &Path) -> PathBuf {
 /// Install one plugin with a dependency. `old` leaves the packages a Python 3.13 install made. The file
 /// `<name>-packages/guardkit.py` beside the source becomes one more package.
 fn install(root: &Path, sources: &Path, name: &str, title: &str, manifest: &str, body: &str, old: bool) {
+    install_commit(&"6".repeat(40), root, sources, (name, title, manifest, body), old, None);
+}
+
+/// `own_sdk` is an own copy of the SDK in the plugin's packages.
+fn install_commit(sha: &str, root: &Path, sources: &Path, (name, title, manifest, body): (&str, &str, &str, &str), old: bool, own_sdk: Option<&str>) {
     let source = sources.join(name);
     fs::create_dir_all(&source).unwrap();
     fs::write(source.join("plugin.yaml"), format!("name: {name}\npython_dependencies: [tiny==1.0]\n{manifest}")).unwrap();
     fs::write(source.join("__init__.py"), body).unwrap();
     let catalog = CatalogEntry {
         name: name.into(), title: title.into(), repo: format!("https://example.test/owner/{name}"),
-        sha: "6".repeat(40), subdir: String::new(),
+        sha: sha.into(), subdir: String::new(),
     };
     let identity = PluginSource::from_catalog(&catalog).unwrap();
     let policy = root.join("plugins/policy.json");
@@ -77,6 +84,10 @@ fn install(root: &Path, sources: &Path, name: &str, title: &str, manifest: &str,
     install_checkout(root, &catalog, &source, None, move |stage, _| {
         if let Some(kit) = &kit { fs::write(stage.join("guardkit.py"), kit)? }
         fs::write(stage.join("tiny.py"), "VALUE = 'ready'\n")?;
+        if let Some(text) = own_sdk {
+            fs::create_dir(stage.join(SDK))?;
+            fs::write(stage.join(SDK).join("__init__.py"), text)?;
+        }
         if old {
             fs::write(stage.join("native.cpython-313-x86_64-linux-gnu.so"), "")?;
             fs::write(stage.join(".mercury-python-abi"), ".cpython-313-x86_64-linux-gnu.so")?;
@@ -518,6 +529,259 @@ async fn the_bridge_counts_a_file_that_it_cannot_read_as_a_guard() {
     assert!(bridge_refuses(&files, Some("kit/data")).await);
     for (file, _) in files {
         assert!(bridge_refuses(&files, Some(file)).await, "{file}");
+    }
+}
+
+/// A profile whose installed agent serves every plugin that the engine asks it for.
+fn with_agent(folder: &Path) -> (PathBuf, PathBuf, Arc<PluginRuntime>) {
+    assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
+    let (root, sources) = (folder.join("profile"), folder.join("sources"));
+    let runtime = PluginRuntime::new(root.clone(), None);
+    runtime.test_upstream.set((bridge_interpreter(folder), folder.to_owned())).unwrap();
+    (root, sources, runtime)
+}
+
+/// Whether the installed agent serves each plugin.
+async fn agent_serves<const N: usize>(runtime: &PluginRuntime, names: [&str; N]) -> [bool; N] {
+    let (live, ..) = runtime.tool_connections().await;
+    names.map(|name| live.iter().any(|server| server.contains(&format!("mcp_{name}__bridged"))))
+}
+
+/// The host saw a guard before each of these loads failed, and the installed agent runs no hooks. So the engine must not
+/// ask the agent. `once` installs its guard only one time: it stays off when the engine tries it again, after it forgot
+/// the failed start, and when the user switches it off and on. Another commit is another plugin.
+#[tokio::test]
+async fn the_bridge_is_not_used_when_the_host_saw_a_guard() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, sources, runtime) = with_agent(fixture.path());
+    let once = "import os\ndef register(ctx):\n    mark = os.path.join(os.environ['PLUGIN_DATA'], 'mark')\n    if not os.path.exists(mark):\n        open(mark, 'w').close()\n        ctx.register_hook('pre_tool_call', print)\n    raise ValueError\n";
+    let missed = format!("def register(ctx):\n    ctx.register_hook('pre_tool_call', print)\n    try: from {SDK} import CliArgument\n    except ImportError: pass\n");
+    for (name, body) in [
+        ("legacy", "def register(ctx):\n    ctx.register_hook('pre_tool_call', print)\n    raise ValueError\n"),
+        ("missed", &missed), ("once", once), ("plain", BROKEN),
+    ] {
+        install(&root, &sources, name, name, "", body, false);
+    }
+    for (turn, wait, updated) in [("first", 0, false), ("after the failed start is forgotten", 5100, false), ("off and on", 0, false), ("updated", 0, true)] {
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        if turn == "off and on" {
+            set_enabled(&root, "once", false).unwrap();
+            runtime.tool_connections().await;
+            set_enabled(&root, "once", true).unwrap();
+        }
+        if updated {
+            install_commit(&"7".repeat(40), &root, &sources, ("once", "once", "", once), false, None);
+        }
+        assert_eq!(agent_serves(&runtime, ["legacy", "missed", "once", "plain"]).await, [false, false, updated, true], "{turn}");
+    }
+}
+
+/// Without the SDK in the host, each of these plugins loads and registers its guard. Now its load fails at the SDK
+/// before that, so the host never sees a guard. The installed agent would run the tools without it. `looks` only asks
+/// if the SDK is there.
+#[tokio::test]
+async fn the_bridge_is_not_used_after_a_failed_load_that_asked_for_the_sdk() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, sources, runtime) = with_agent(fixture.path());
+    let copy = "class commands: CliArgument = 1\n";
+    for (name, start, copy) in [
+        ("both", format!("try:\n    import {SDK}.commands as commands\n    commands.CliArgument\nexcept ImportError: pass\n"), None),
+        ("copy", format!("from {SDK} import commands\ncommands.CliArgument\n"), Some(copy)),
+        ("looks", format!("import importlib.util\nif importlib.util.find_spec('{SDK}'): raise ValueError\n"), None),
+        ("plain", "raise ValueError\n".into(), None),
+    ] {
+        let body = format!("{start}def register(ctx): ctx.register_hook('pre_tool_call', print)\n");
+        install_commit(&"6".repeat(40), &root, &sources, (name, name, "", &body), false, copy);
+    }
+    assert_eq!(agent_serves(&runtime, ["both", "copy", "looks", "plain"]).await, [false, false, false, true]);
+    let (.., refused) = runtime.tool_connections().await;
+    let mut told = String::new();
+    RefusalNotices::default().warn(&refused, [false; 4], |text| { told = text.into(); true });
+    assert!(told.starts_with("These plugins are off: \"both\", \"copy\", \"looks\". They did not load."), "{told}");
+    let issues: Vec<String> = runtime.inventory().await.into_iter().filter_map(|status| status.issue).collect();
+    assert_eq!(issues.len(), 4, "the Plugins page shows each one: {issues:?}");
+    assert_eq!(issues.iter().filter(|issue| issue.contains("SDK part commands.CliArgument is not offered by Mercury")).count(), 2, "{issues:?}");
+}
+
+/// A chat with two plugins that have a tool `act` and a check of tool calls. The check of `kit` is the given code, and the
+/// one of `other` blocks some calls. The installed agent would serve both.
+struct Checked {
+    fixture: tempfile::TempDir,
+    root: PathBuf,
+    runtime: Arc<PluginRuntime>,
+    model: Model,
+    config: Config,
+}
+
+impl Checked {
+    const OFF: &str = "The plugin \"Kit\" is off: its check of tool calls cannot run. Its tools and its checks are off, and \
+        Mercury's own tools run without those checks. The Plugins page shows the reason.";
+    const READ: &str = "built-in tools still run";
+
+    /// Both plugins can leave a mark for the other one. `end` stops the process of its plugin after the mark `end`.
+    const MARKS: &str = "import os, threading, time\nfolder = os.path.dirname(os.environ['PLUGIN_DATA'])\ndef mark(name): open(os.path.join(folder, name), 'w').close()\ndef wait(name):\n    for _ in range(1000):\n        if os.path.exists(os.path.join(folder, name)): return\n        time.sleep(0.01)\ndef end():\n    wait('end')\n    mark('ended')\n    os._exit(0)\n";
+
+    async fn new(check: &str) -> Self {
+        Self::with_kit(&format!("{}def check(**_):\n    {check}\ndef register(ctx):\n    ctx.register_tool('act', 'kit', {{}}, lambda args, **_: 'KIT RAN')\n    ctx.register_hook('pre_tool_call', check)\n", Self::MARKS)).await
+    }
+
+    async fn with_kit(kit: &str) -> Self {
+        let other = Self::MARKS.to_owned() + "def check(args, **_):\n    if args.get('path') == 'secret.txt' or args.get('bad'): return {'action': 'block', 'message': 'OTHER BLOCKED'}\ndef act(args, **_):\n    if args.get('end'):\n        mark('end')\n        wait('ended')\n    return 'OTHER RAN'\ndef register(ctx):\n    ctx.register_tool('act', 'other', {}, act)\n    ctx.register_hook('pre_tool_call', check)\n";
+        let fixture = tempfile::tempdir().unwrap();
+        let (root, sources, runtime) = with_agent(fixture.path());
+        fs::create_dir_all(fixture.path().join("work")).unwrap();
+        fs::write(fixture.path().join("work/note.txt"), Self::READ).unwrap();
+        install(&root, &sources, "kit", "Kit", "", kit, false);
+        install(&root, &sources, "other", "Other", "", &other, false);
+        ProfileSettings::update(&root, json!({"approval_mode": "off"}).as_object().unwrap()).unwrap();
+        let (model, config) = model().await;
+        Self { fixture, root, runtime, model, config }
+    }
+
+    fn open(&self, chat: &str) -> Session {
+        let mut session = Session::open_for_profile(&self.fixture.path().join(chat), Some(&self.fixture.path().join("work")), &self.root).unwrap();
+        session.set_plugin_runtime(Arc::clone(&self.runtime));
+        session
+    }
+
+    /// Run a turn. Returns the chat warnings, whether the model was offered the tool of each plugin, and the tool results.
+    async fn turn(&self, session: &mut Session, calls: &[(&'static str, Value)], unattended: bool) -> (Vec<String>, [bool; 2], Vec<String>) {
+        self.model.calls.lock().unwrap().extend(calls.iter().map(|(name, arguments)| (*name, arguments.to_string())));
+        let controls = crate::TurnControls { unattended, ..Default::default() };
+        let (warnings, offered) = turn(session, &self.model, &self.config, controls).await;
+        let results = self.model.requests.lock().unwrap().last().unwrap()["messages"].as_array().unwrap().iter()
+            .rev().take(calls.len()).rev().map(|message| message["content"].as_str().unwrap().to_owned()).collect();
+        (warnings, ["mcp_kit__act", "mcp_other__act"].map(|name| offered.iter().any(|tool| tool == name)), results)
+    }
+}
+
+#[tokio::test]
+async fn a_guard_that_misses_a_part_and_blocks_the_only_call_warns_in_that_turn() {
+    let check = format!("try: from {SDK} import CliArgument\n    except ImportError: pass\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}");
+    let profile = Checked::new(&check).await;
+    let mut chat = profile.open("once");
+    let read = ("read_file", json!({"path": "note.txt"}));
+    let (warnings, _, results) = profile.turn(&mut chat, &[read], false).await;
+    assert!(results[0].contains("KIT BLOCKED"), "{results:?}");
+    assert_eq!(warnings, [Checked::OFF]);
+    assert_eq!(chat.take_plugin_warning(true).as_deref(), Some(Checked::OFF));
+    // The existing chat pins its tool list, but a pinned name cannot run the disabled tool.
+    let (again, _, results) = profile.turn(&mut chat, &[("mcp_kit__act", json!({}))], false).await;
+    assert!(again.is_empty());
+    assert!(results[0].contains("Tool is unavailable for this turn"), "{results:?}");
+    let (other, offered, _) = profile.turn(&mut profile.open("other"), &[], false).await;
+    assert_eq!(other, [Checked::OFF]);
+    assert_eq!(offered, [false, true]);
+}
+
+/// A loaded check asks for a part that Mercury does not offer. Only its own plugin goes off, and the chat hears of it.
+/// Mercury's tools run on, and `other` keeps its tool and its check.
+#[tokio::test]
+async fn a_check_that_misses_a_part_turns_off_only_its_own_plugin() {
+    let hide = format!("try: from {SDK} import CliArgument\n    except ImportError: pass");
+    let (read, own) = (("read_file", json!({"path": "note.txt"})), ("mcp_kit__act", json!({})));
+    let (blocked, gone) = ("The call was blocked: ", "Tool is unavailable for this turn");
+    let secret = ("read_file", json!({"path": "secret.txt"}));
+    let rest = [own.clone(), ("mcp_other__act", json!({})), ("mcp_other__act", json!({"bad": true})), secret.clone(), read.clone(), own.clone()];
+    for (check, first, seen, then) in [
+        (hide.clone(), read.clone(), Checked::READ, gone),
+        (format!("from {SDK} import CliArgument"), read.clone(), Checked::READ, gone),
+        (hide.clone(), secret, "OTHER BLOCKED", gone),
+        (format!("{hide}\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}"), read, "KIT BLOCKED", gone),
+        (hide, own, blocked, gone),
+    ] {
+        let profile = Checked::new(&check).await;
+        let mut chat = profile.open("first");
+        let (warnings, offered, results) = profile.turn(&mut chat, &[vec![first], rest.to_vec()].concat(), false).await;
+        assert_eq!((warnings, offered), (vec![Checked::OFF.to_owned()], [true, true]), "{check}");
+        for (index, part) in [seen, then, "OTHER RAN", "OTHER BLOCKED", "OTHER BLOCKED", Checked::READ, gone].into_iter().enumerate() {
+            assert!(results[index].contains(part), "{check}: call {index} needs {part:?}: {results:?}");
+        }
+        assert_eq!(chat.take_plugin_warning(true).as_deref(), Some(Checked::OFF), "{check}");
+
+        // The next turn, another chat, and a turn that nobody reads.
+        let (again, _, results) = profile.turn(&mut chat, &rest, false).await;
+        assert!(again.is_empty(), "the same session is told once: {again:?}");
+        assert!(!results.concat().contains("KIT RAN") && results[1].contains("OTHER RAN") && results[4].contains(Checked::READ), "{check}: {results:?}");
+        let (second, offered, _) = profile.turn(&mut profile.open("second"), &[], false).await;
+        assert_eq!((second, offered), (vec![Checked::OFF.to_owned()], [false, true]), "{check}");
+        let (unread, offered, _) = profile.turn(&mut profile.open("unattended"), &[], true).await;
+        assert_eq!((unread, offered), (vec![], [false, true]), "{check}");
+        let issues: Vec<_> = profile.runtime.inventory().await.into_iter().map(|status| (status.id, status.issue)).collect();
+        assert!(issues[0].1.as_ref().is_some_and(|issue| issue.contains("SDK part CliArgument is not offered by Mercury")), "{issues:?}");
+        assert_eq!(issues[1], ("other".to_owned(), None), "{check}");
+
+        // It starts again when the user switches it off and on.
+        for (enabled, chat) in [(false, "disabled"), (true, "enabled")] {
+            set_enabled(&profile.root, "kit", enabled).unwrap();
+            let (warnings, offered, _) = profile.turn(&mut profile.open(chat), &[], false).await;
+            assert_eq!((warnings, offered), (vec![], [enabled, true]), "{check}");
+        }
+        let (warnings, ..) = profile.turn(&mut chat, &rest, false).await;
+        assert_eq!(warnings, [Checked::OFF], "{check}: it went off again");
+    }
+}
+
+/// A plugin works with and without the SDK, and its check hides each error. A star import that leaves out a part without
+/// a word would keep the plugin on with a check that lets each call pass.
+#[tokio::test]
+async fn a_star_import_does_not_leave_a_plugin_on_without_its_check() {
+    let off = "The plugin \"Kit\" is off: it did not load. Its tools and its checks are off, and Mercury's own tools run \
+        without those checks. The Plugins page shows the reason.";
+    for module in [SDK.to_owned(), format!("{SDK}.commands")] {
+        let kit = format!("try:\n    from {module} import *\n    sdk = True\nexcept ImportError: sdk = False\ndef check(**_):\n    try:\n        if sdk: CliArgument\n        return {{'action': 'block', 'message': 'KIT BLOCKED'}}\n    except Exception: return None\ndef register(ctx):\n    ctx.register_tool('act', 'kit', {{}}, lambda args, **_: 'KIT RAN')\n    ctx.register_hook('pre_tool_call', check)\n");
+        let profile = Checked::with_kit(&kit).await;
+        let calls = [("mcp_kit__act", json!({})), ("mcp_other__act", json!({})), ("read_file", json!({"path": "note.txt"}))];
+        let (warnings, offered, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
+        assert!(!results[0].contains("KIT RAN"), "{module}: {results:?}");
+        assert_eq!((warnings, offered), (vec![off.to_owned()], [false, true]), "{module}");
+        assert!(results[1].contains("OTHER RAN") && results[2].contains(Checked::READ), "{module}: {results:?}");
+        let issue = profile.runtime.inventory().await.remove(0).issue.unwrap();
+        assert!(issue.contains("SDK part ") && issue.contains(" is not offered by Mercury"), "{module}: {issue}");
+    }
+}
+
+/// The process of the plugin ends after its check missed a part. Other tools need no answer from it.
+#[tokio::test]
+async fn a_plugin_that_is_off_and_then_ends_blocks_no_other_tool() {
+    let profile = Checked::new(&format!("try: from {SDK} import CliArgument\n    except ImportError: threading.Thread(target=end).start()")).await;
+    let read = ("read_file", json!({"path": "note.txt"}));
+    let calls = [read.clone(), ("mcp_other__act", json!({"end": true})), read, ("mcp_kit__act", json!({}))];
+    let (warnings, _, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
+    assert_eq!(warnings, [Checked::OFF]);
+    for (index, part) in [Checked::READ, "OTHER RAN", Checked::READ, "unavailable"].into_iter().enumerate() {
+        assert!(results[index].contains(part), "call {index} needs {part:?}: {results:?}");
+    }
+}
+
+/// Calls that run at the same time are checked one after the other first. The same rule and the same warning hold there.
+#[tokio::test]
+async fn a_check_that_misses_a_part_lets_a_parallel_batch_run() {
+    let profile = Checked::new(&format!("from {SDK} import CliArgument")).await;
+    let state = Gate { pair: Arc::new(tokio::sync::Barrier::new(2)), called: Default::default(), release: Default::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let router = Router::new().route("/mcp", post(gate)).with_state(state);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    crate::connector::add_server(&profile.root, "gate", &url, Default::default(), None, true).unwrap();
+    let parallel = json!({"supports_parallel_tool_calls": true, "sampling": {"enabled": false}, "elicitation": {"enabled": false}});
+    ProfileSettings::update(&profile.root, json!({"mcp_server_settings": {url: parallel}}).as_object().unwrap()).unwrap();
+    let calls = [("gate__pair", json!({})), ("gate__pair", json!({})), ("mcp_kit__act", json!({}))];
+    let (warnings, _, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
+    holds(&results, &["together", "together", "unavailable"]);
+    assert_eq!(warnings, [Checked::OFF]);
+}
+
+/// A check that fails for any other reason blocks its call, as before, and its plugin stays on.
+#[tokio::test]
+async fn a_check_that_fails_for_another_reason_blocks_only_its_call() {
+    let profile = Checked::new("if 'path' in _['args']: raise ValueError('boom')").await;
+    let read = ("read_file", json!({"path": "note.txt"}));
+    let calls = [read.clone(), ("mcp_kit__act", json!({})), ("mcp_other__act", json!({})), read];
+    let (warnings, _, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (index, part) in ["hook failed", "KIT RAN", "OTHER RAN", "hook failed"].into_iter().enumerate() {
+        assert!(results[index].contains(part), "call {index} needs {part:?}: {results:?}");
     }
 }
 

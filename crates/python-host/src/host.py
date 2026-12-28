@@ -16,6 +16,7 @@ import types
 from contextlib import nullcontext, suppress
 from enum import Enum
 from importlib.machinery import EXTENSION_SUFFIXES
+from mercury_plugin_sdk import ToolCheck, asked_for_sdk, check_fault, enter_check, is_action, load_fault, refusal_note
 from mercury_registration_compat import ProviderReplay, RegistrationBoundary
 
 # The protocol owns stdout; anything a plugin prints goes to stderr.
@@ -142,6 +143,11 @@ def dumps(value):
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
+def _blocks(result):
+    """Whether the engine reads this answer of a check as a block."""
+    return isinstance(result, dict) and "block" in (result.get("action"), result.get("decision"))
+
+
 _TOOL_HOOKS = {"pre_tool_call", "transform_tool_result", "post_tool_call"}
 _LIFECYCLE_HOOKS = {"on_session_end", "on_session_delete"}
 _MEMORY_METHODS = {
@@ -203,6 +209,8 @@ class DuplicateContribution(ValueError):
 
 def failure_note(exc, provided, registrar_note=""):
     """Expose host-generated diagnostics without relaying plugin exception text."""
+    if (refusal := refusal_note(exc)) is not None:
+        return refusal
     kind = type(exc)
     if kind is ImportError or kind is ModuleNotFoundError:
         return compatibility_note(exc, provided)
@@ -506,6 +514,7 @@ class PluginHost(RegistrationBoundary):
     def _call_tool(self, params, running=None):
         if self._closed:
             raise RuntimeError("Plugin activation has ended")
+        self._refuse_when_off()
         name = params.get("name", "")
         entry = self._tools.get(name)
         if entry is None or not self._tool_available(entry):
@@ -562,6 +571,29 @@ class PluginHost(RegistrationBoundary):
         return None if result is None else str(result)
 
     def _run_hook(self, params):
+        if params["name"] != "pre_tool_call":
+            return self._run_callbacks(params)
+        with ToolCheck():
+            answer = self._run_callbacks(params)
+        # After a missed part, only a "block" is an answer to rely on.
+        if not any(map(_blocks, answer["results"])):
+            self._refuse_when_off()
+        elif (fault := check_fault()) is not None:
+            # Keep the explicit block and notify this chat even if there is no next call.
+            answer["guard_off"] = fault
+        return answer
+
+    def _refuse_when_off(self):
+        """Raise if the plugin did not load, or if its check of tool calls missed a part. The check can hide that and
+        remember it, so the plugin serves nothing more until it starts again."""
+        if self._failure is not None:
+            raise RuntimeError(self._failure)
+        if (fault := check_fault()) is not None:
+            raise RuntimeError(
+                f'The plugin "{self.plugin_id}" is off, because its check of tool calls asked for a part that it did not '
+                f"get. {fault}. To start the plugin again, disable and enable it on the Plugins page, or restart Mercury.")
+
+    def _run_callbacks(self, params):
         name = params["name"]
         results = []
         with self._scope(params.get("context", {})):
@@ -570,9 +602,13 @@ class PluginHost(RegistrationBoundary):
                     continue
                 try:
                     result = call(callback, (), params.get("kwargs", {}))
+                    if name == "pre_tool_call" and is_action(result):
+                        result = {"action": "block", "message": "Mercury does not read an SDK action from this hook yet"}
                     if result is not None:
                         results.append(result)
                 except Exception as exc:
+                    if name == "pre_tool_call" and check_fault() is not None:
+                        continue  # This callback cannot run. Another one can still block the call.
                     if name == "pre_tool_call" or name in _LIFECYCLE_HOOKS:
                         raise
                     print(f"{self.plugin_id}: {name} hook failed: {exc}", file=sys.stderr)
@@ -678,8 +714,7 @@ class PluginHost(RegistrationBoundary):
     def _dispatch(self, method, params):
         if method == "hermes/unload":
             return self.close()
-        if self._failure is not None:
-            raise RuntimeError(self._failure)
+        self._refuse_when_off()
         if self._closed:
             raise RuntimeError("Plugin activation has ended")
         if method == "initialize":
@@ -718,6 +753,7 @@ class PluginHost(RegistrationBoundary):
         return _Running()
 
     def call_tool_json(self, encoded, running, parent):
+        enter_check(False)
         token = _parent_request.set(parent)
         try:
             return json.dumps(self._call_tool(json.loads(encoded), running), default=str, allow_nan=False)
@@ -779,29 +815,35 @@ def _stale_reason(packages):
 
 def start(plugin_dir, name, packages, home, compat, service, version):
     """The plugin's host. Its `refused_packages` is true only when the packages themselves were
-    refused as built for another Python; this function sets it after any plugin code."""
+    refused as built for another Python. Its `guard_off` is true when the plugin did not load and the
+    host saw its check of tool calls, or a request for the SDK: the check can come after that. This
+    function sets both after any plugin code."""
     # Decided first: nothing can be imported from the packages folder and no plugin code has run,
     # so no error text of a plugin can claim this answer.
     reason = _stale_reason(packages) if packages else None
     if reason is not None:
         host = PluginHost(name, None, None, version)
         host.fail(reason)
-        host.refused_packages = True
+        host.refused_packages, host.guard_off = True, False
         return host
     if packages:
         sys.path.insert(0, packages)
     if home:
         compat.install(home)
     host = PluginHost(name, compat if home else None, service, version)
+    guard_off = False
     try:
         host.activate(plugin_dir)
+        if (fault := load_fault()) is not None:
+            raise RuntimeError(fault)
     except BaseException as exc:
         # The activation is withdrawn, and the reason becomes this host's answer to the
         # client: a process that only printed to stderr left that reason unread.
+        guard_off = asked_for_sdk() or any(hook == "pre_tool_call" for hook, _ in host._hooks)
         with suppress(Exception):
             host.close()
         host.fail(str(exc))
-    host.refused_packages = False
+    host.refused_packages, host.guard_off = False, guard_off
     return host
 
 

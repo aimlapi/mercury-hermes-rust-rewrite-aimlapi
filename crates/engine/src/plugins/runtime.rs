@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Config, inference::ProviderRoute,
     mcp::{Mcp, Stdio},
-    plugin_worker::{StalePackages, Worker, WorkerAdmission},
+    plugin_worker::{GuardOff, StalePackages, Worker, WorkerAdmission},
     settings::{MemoryProvider, ProfileSettings},
 };
 use anyhow::{Context, Result, ensure};
@@ -185,6 +185,10 @@ pub struct PluginRuntime {
     name: String,
     chat: Option<ProviderRoute>,
     activations: Mutex<ActivationRegistry>,
+    /// The id and commit of each plugin that failed to start after the host saw its check of tool calls, or a request
+    /// for the upstream SDK. A later start can fail before that: the plugin can install the check one time and remember
+    /// it in a file.
+    guards_off: Mutex<BTreeSet<(String, String)>>,
     closed: AtomicBool,
     /// Tests name their own installed agent here; a build otherwise looks it up on this machine.
     #[cfg(test)]
@@ -321,6 +325,7 @@ impl PluginRuntime {
             name,
             chat,
             activations: Mutex::new(ActivationRegistry::default()),
+            guards_off: Mutex::default(),
             closed: AtomicBool::new(false),
             #[cfg(test)]
             test_upstream: Default::default(),
@@ -536,7 +541,14 @@ impl PluginRuntime {
             let Some(slot) = candidate.activation else { continue };
             let connection = match slot.open(self).await {
                 Ok(running) => {
-                    running.connection.plugin_view().await
+                    let view = running.connection.plugin_view().await;
+                    if let Some(reason) = running.worker.guard_off() {
+                        errors.push(format!("{}: {reason}", candidate.installed.title));
+                        refused.push(RefusedPlugin::new(&candidate.installed, Fault::GuardOff));
+                        None
+                    } else {
+                        view
+                    }
                 }
                 // The installed agent would serve these tools without the plugin's hooks.
                 Err(error) if !candidate.exclusive && error.is::<StalePackages>() => {
@@ -546,7 +558,10 @@ impl PluginRuntime {
                 }
                 // A busy lock means that nothing checked the packages: no bridge either.
                 Err(error) if !candidate.exclusive && !error.is::<StartupBusy>() && slot.admission.check().is_ok() => {
-                    match slot.bridge(self).await {
+                    // The agent would run the plugin's tools without its check.
+                    let guard_off = self.guards_off.lock().await.contains(&slot.commit());
+                    let bridge = if guard_off { Err(anyhow::anyhow!("an installed agent could run it without its check of tool calls")) } else { slot.bridge(self).await };
+                    match bridge {
                         Ok(bridge) => Some(bridge),
                         Err(bridge) => {
                             errors.push(format!("{}: {error}; {bridge}", candidate.installed.title));
@@ -644,6 +659,10 @@ impl Activation {
         }
     }
 
+    fn commit(&self) -> (String, String) {
+        (self.id.clone(), self.key.sha.clone())
+    }
+
     async fn open(&self, runtime: &PluginRuntime) -> Result<&Running> {
         let _activation_lifecycle = self.lifecycle.lock().await;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
@@ -652,6 +671,9 @@ impl Activation {
             self.admission.check()?;
         }
         let result = self.running.get_or_init(|| self.start(runtime)).await;
+        if matches!(result, Err(error) if error.is::<GuardOff>()) {
+            runtime.guards_off.lock().await.insert(self.commit());
+        }
         #[cfg(test)]
         if result.is_err() && let Some(then) = runtime.test_start_failed.get() {
             then(&self.id);

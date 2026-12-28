@@ -1,6 +1,7 @@
-//! The chat warning for a plugin that is off: the install check stopped it, another Python built its packages, or
-//! neither the host nor an installed agent loaded it. Its tools and checks are off, so an attended chat is told once
-//! in each session. A plugin whose process stops in a turn is off for that turn, and the chat is told each time.
+//! The chat warning for a plugin that is off: the install check stopped it, another Python built its packages,
+//! neither the host nor an installed agent loaded it, or its check of tool calls cannot run. Its tools and checks are
+//! off, so an attended chat is told once in each session. A plugin whose process stops in a turn is off for that turn,
+//! and the chat is told each time.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -12,6 +13,8 @@ pub(crate) enum Fault {
     NotLoaded,
     /// The process ended in this turn. The next message starts the plugin again.
     Stopped,
+    /// Its check asked for an SDK part that Mercury does not have. It stays off until the user starts it again.
+    GuardOff,
 }
 
 pub(crate) struct RefusedPlugin {
@@ -72,15 +75,20 @@ impl RefusalNotices {
         }
     }
 
-    /// The warning for a plugin whose process stopped in this turn, unless nobody reads the turn. The reply of the
-    /// turn carries it too.
+    /// The warning for a plugin that goes off in this turn, unless nobody reads the turn. The reply of the turn carries
+    /// it too.
     pub(crate) fn stopped(&mut self, plugin: &RefusedPlugin) -> Option<String> {
         let text = fault_warning(plugin.fault, &[plugin]).filter(|_| !self.unread)?;
-        let (_, reply) = self.reply.get_or_insert_default();
+        let (named, reply) = self.reply.get_or_insert_default();
         if !reply.is_empty() {
             reply.push(' ');
         }
         reply.push_str(&text);
+        // This one is still off in the next turn, which must not tell the same chat again.
+        if plugin.fault == Fault::GuardOff {
+            named.push(plugin.id.clone());
+            self.pending.push(plugin.id.clone());
+        }
         Some(text)
     }
 
@@ -124,7 +132,7 @@ fn shown_name(plugin: &RefusedPlugin) -> String {
 }
 
 fn warning(plugins: &[&RefusedPlugin]) -> Option<String> {
-    let texts: Vec<String> = [Fault::CheckFailed, Fault::OldPackages, Fault::NotLoaded].into_iter()
+    let texts: Vec<String> = [Fault::CheckFailed, Fault::OldPackages, Fault::NotLoaded, Fault::GuardOff].into_iter()
         .filter_map(|fault| {
             let same: Vec<_> = plugins.iter().copied().filter(|plugin| plugin.fault == fault).collect();
             fault_warning(fault, &same)
@@ -155,6 +163,14 @@ fn fault_warning(fault: Fault, plugins: &[&RefusedPlugin]) -> Option<String> {
         (_, Fault::NotLoaded) => Some(format!(
             "These plugins are off: {names}. They did not load. Their tools and their checks are off, and \
              Mercury's own tools run without those checks. The Plugins page shows the reasons."
+        )),
+        (1, Fault::GuardOff) => Some(format!(
+            "The plugin {names} is off: its check of tool calls cannot run. Its tools and its checks are off, and \
+             Mercury's own tools run without those checks. The Plugins page shows the reason."
+        )),
+        (_, Fault::GuardOff) => Some(format!(
+            "These plugins are off: {names}. Their checks of tool calls cannot run. Their tools and their checks are \
+             off, and Mercury's own tools run without those checks. The Plugins page shows the reasons."
         )),
         (1, Fault::OldPackages) => Some(format!(
             "The plugin {names} is off: its Python packages were built for another Python. Its tools and \
@@ -257,6 +273,36 @@ mod tests {
             told(&mut notices, &[], unread);
             assert_eq!((notices.stopped(&kit), notices.take(true)), (None, None), "{unread:?}");
         }
+    }
+
+    #[test]
+    fn a_plugin_that_goes_off_during_a_turn_and_stays_off_is_told_once() {
+        let off = |id: &str| RefusedPlugin { fault: Fault::GuardOff, ..refused(id, id) };
+        let late = "The plugin \"kit\" is off: its check of tool calls cannot run. Its tools and its checks are off, and \
+            Mercury's own tools run without those checks. The Plugins page shows the reason.";
+        let mut notices = RefusalNotices::default();
+        let first = told(&mut notices, &[refused("old", "Old")], CHAT).unwrap();
+        assert_eq!(notices.stopped(&off("kit")).as_deref(), Some(late));
+        assert_eq!(notices.take(true), Some(format!("{first} {late}")));
+        notices.settle(true);
+        assert_eq!(told(&mut notices, &[refused("old", "Old"), off("kit")], CHAT), None, "both are told");
+        assert_eq!(notices.take(true), None);
+
+        assert_eq!(told(&mut notices, &[], CHAT), None, "the user started it again");
+        assert_eq!(notices.stopped(&off("kit")).as_deref(), Some(late), "and it went off again");
+        assert_eq!(notices.take(false), None);
+        notices.settle(false);
+
+        let mut stopped = RefusalNotices::default();
+        assert_eq!(told(&mut stopped, &[], CHAT), None);
+        assert!(stopped.stopped(&off("kit")).is_some());
+        stopped.settle(false);
+        let both = told(&mut stopped, &[off("kit"), off("two")], CHAT).unwrap();
+        assert_eq!(both, "These plugins are off: \"kit\", \"two\". Their checks of tool calls cannot run. Their tools and \
+            their checks are off, and Mercury's own tools run without those checks. The Plugins page shows the reasons.",
+            "the turn failed or was stopped, so the chat is told again");
+        told(&mut stopped, &[], [true, false, false, false]);
+        assert_eq!((stopped.stopped(&off("new")), stopped.take(true)), (None, None), "nobody reads this turn");
     }
 
     #[test]
