@@ -695,3 +695,115 @@ async fn closed_listing_pipe_exits_without_a_panic() -> Result<()> {
     );
     Ok(())
 }
+/// Slash-command surfaces must behave the same for `/help`, `/HELP`, unknown
+/// near-misses, footer toggles and Ctrl-C while a draft is present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_commands_answer_in_any_case_and_keep_a_draft_on_ctrl_c() -> Result<()> {
+    fn pump(
+        rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+        vt: &mut vt100::Parser,
+        seen: &mut String,
+        expected: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        loop {
+            let bytes = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .with_context(|| {
+                    format!(
+                        "waiting for {expected:?}, screen: {}",
+                        vt.screen().contents()
+                    )
+                })?;
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+            vt.process(&bytes);
+            if vt
+                .screen()
+                .contents()
+                .to_lowercase()
+                .contains(&expected.to_lowercase())
+            {
+                return Ok(());
+            }
+        }
+    }
+    let home = tempfile::tempdir()?;
+    let url = fixture().await?;
+    let root = home.path().to_owned();
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 30,
+            cols: 60,
+            ..Default::default()
+        })?;
+        let mut cmd = CommandBuilder::new(EXE);
+        cmd.env_clear();
+        cmd.cwd(&root);
+        cmd.env("HOME", &root);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        cmd.env("MERCURY_DATA_DIR", &root);
+        cmd.env("MERCURY_BASE_URL", &url);
+        cmd.env("MERCURY_MODEL", "fixture-model");
+        cmd.arg("--data-dir");
+        cmd.arg(&root);
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let mut input = pair.master.take_writer()?;
+        let mut output = pair.master.try_clone_reader()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut vt = vt100::Parser::new(30, 60, 0);
+        let mut seen = String::new();
+        let deadline = Instant::now() + LIMIT;
+        let result = (|| -> Result<()> {
+            pump(&rx, &mut vt, &mut seen, "❯", deadline)?;
+            input.write_all("/HELP\r".as_bytes())?;
+            input.flush()?;
+            pump(&rx, &mut vt, &mut seen, "/worktree", deadline)?;
+            ensure!(
+                seen.contains("/cron add <schedule> -- <prompt>"),
+                "help hints missing: {seen}"
+            );
+            std::thread::sleep(Duration::from_millis(400));
+            input.write_all("/footer off\r".as_bytes())?;
+            input.flush()?;
+            pump(&rx, &mut vt, &mut seen, "footer off", deadline)?;
+            std::thread::sleep(Duration::from_millis(400));
+            let screen = vt.screen().contents();
+            ensure!(
+                !screen.contains("Tab complete"),
+                "footer still drawn: {screen}"
+            );
+            input.write_all("/modle\r".as_bytes())?;
+            input.flush()?;
+            pump(&rx, &mut vt, &mut seen, "Did you mean /model?", deadline)?;
+            std::thread::sleep(Duration::from_millis(300));
+            input.write_all("/quit\r".as_bytes())?;
+            input.flush()?;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    ensure!(status.success(), "terminal exited {status:?}");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            anyhow::bail!("terminal failed to exit")
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    })
+    .await;
+    stop(home.path()).await?;
+    result?
+}

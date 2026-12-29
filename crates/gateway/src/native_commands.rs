@@ -1236,6 +1236,13 @@ pub(super) fn parse(raw: &str) -> Parsed<'_> {
     if let Some((definition, _, args)) = best {
         return Parsed::Builtin { definition, args };
     }
+    if let Some(definition) = unique_prefix(&root) {
+        let end = input.find(char::is_whitespace).unwrap_or(input.len());
+        return Parsed::Builtin {
+            definition,
+            args: input[end..].trim_start(),
+        };
+    }
     if is_reserved(&root) {
         return Parsed::Reserved { name: root };
     }
@@ -1245,6 +1252,69 @@ pub(super) fn parse(raw: &str) -> Parsed<'_> {
         .split_once(char::is_whitespace)
         .map_or("", |(_, args)| args);
     Parsed::Plugin { name: root, args }
+}
+
+/// The one command whose first word extends `root`, when exactly one does.
+/// Typing `/mod` therefore runs `/model`, while `/st` stays unknown because it
+/// could mean `/status`, `/steer` or `/stop`.
+fn unique_prefix(root: &str) -> Option<&'static Definition> {
+    if root.chars().count() < 3 {
+        return None;
+    }
+    let mut found: Option<&'static Definition> = None;
+    for definition in DEFINITIONS {
+        let extends = std::iter::once(definition.path)
+            .chain(definition.aliases.iter().copied())
+            .filter_map(|path| path.split_whitespace().next())
+            .any(|first| first != root && first.starts_with(root));
+        if !extends {
+            continue;
+        }
+        if found.is_some_and(|prior| prior.action != definition.action) {
+            return None;
+        }
+        found = Some(definition);
+    }
+    found
+}
+
+/// The closest command to a mistyped name, for the `Did you mean` hint.
+pub(super) fn suggest(name: &str) -> Option<String> {
+    let typed = format!("/{}", canonical_word(name.trim_start_matches('/')));
+    DEFINITIONS
+        .iter()
+        .flat_map(|definition| {
+            std::iter::once(definition.path).chain(definition.aliases.iter().copied())
+        })
+        .map(|path| format!("/{path}"))
+        .filter(|path| *path != typed)
+        .map(|path| (distance(&typed, &path), path))
+        .filter(|(gaps, path)| {
+            *gaps <= 2 && *gaps * 2 <= path.chars().count().max(typed.chars().count())
+        })
+        .min_by_key(|(gaps, _)| *gaps)
+        .map(|(_, path)| path)
+}
+
+/// Edit distance between two command paths, used only for suggestions.
+pub(super) fn distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (index, source) in left.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, target) in right.iter().enumerate() {
+            let above = row[column + 1];
+            row[column + 1] = if source == target {
+                diagonal
+            } else {
+                1 + diagonal.min(above).min(row[column])
+            };
+            diagonal = above;
+        }
+    }
+    row[right.len()]
 }
 
 #[cfg(test)]
@@ -1273,6 +1343,28 @@ mod tests {
             matches!(parse("/my_plugin  a  b "), Parsed::Plugin { name, args } if name == "my-plugin" && args == " a  b")
         );
     }
+    #[test]
+    fn unique_prefixes_expand_and_ambiguous_ones_stay_unknown() {
+        assert!(matches!(
+            parse("/mod"),
+            Parsed::Builtin { definition, args }
+                if definition.action == Action::Model && args.is_empty()
+        ));
+        assert!(matches!(
+            parse("/mode  keep me"),
+            Parsed::Builtin { definition, args }
+                if definition.action == Action::Model && args == "keep me"
+        ));
+        assert!(!matches!(parse("/st"), Parsed::Builtin { .. }));
+        assert!(!matches!(parse("/c"), Parsed::Builtin { .. }));
+    }
+
+    #[test]
+    fn near_misses_suggest_one_real_command() {
+        assert_eq!(suggest("modle").as_deref(), Some("/model"));
+        assert_eq!(suggest("/nope").as_deref(), None);
+    }
+
     #[test]
     fn reserved_and_retired_names_cannot_be_claimed() {
         for name in [

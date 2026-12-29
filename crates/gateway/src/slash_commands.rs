@@ -132,6 +132,19 @@ impl CommandCatalog {
         self.commands.insert(path, description);
     }
 
+    /// The canonical command a mistyped name most likely meant.
+    fn suggestion(&self, typed: &str) -> Option<String> {
+        self.commands
+            .keys()
+            .filter(|known| known.as_str() != typed)
+            .map(|known| (super::native_commands::distance(typed, known), known))
+            .filter(|(distance, known)| {
+                *distance <= 2 && *distance * 2 <= known.chars().count().max(typed.chars().count())
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, known)| known.clone())
+    }
+
     fn resolve(&self, raw: &str) -> RpcResult {
         if let Parsed::Retired { name } = parse(raw) {
             return Err(retired_command(&name));
@@ -140,7 +153,7 @@ impl CommandCatalog {
         let canonical = self
             .canon
             .get(&name)
-            .ok_or_else(|| unknown_command(&name))?;
+            .ok_or_else(|| unknown_command(&name, self.suggestion(&name)))?;
         let description = &self.commands[canonical];
         let mut result = serde_json::to_value(description).map_err(RpcError::internal)?;
         result["canonical"] = json!(canonical);
@@ -186,13 +199,27 @@ fn retired_command(name: &str) -> RpcError {
     )
 }
 
-fn unknown_command(path: &str) -> RpcError {
+fn unknown_command(path: &str, suggestion: Option<String>) -> RpcError {
+    let suggestion = suggestion.or_else(|| super::native_commands::suggest(path));
+    let hint = match suggestion {
+        Some(name) => format!(" Did you mean {name}?"),
+        None => String::new(),
+    };
     RpcError::new(
         4004,
         "unknown_command",
-        format!("{path} is unavailable for this client"),
+        format!("Nothing was sent: {path} is not a command.{hint} Type /help for the command list."),
     )
 }
+
+fn disabled_command(path: &str) -> RpcError {
+    RpcError::new(
+        4004,
+        "command_disabled",
+        format!("{path} is not enabled for this profile"),
+    )
+}
+
 
 fn private_command() -> RpcError {
     RpcError::new(
@@ -518,7 +545,7 @@ impl Shared {
                 self.execute_native(definition, args, params, peer).await
             }
             Parsed::Retired { name } => Err(retired_command(&name)),
-            Parsed::Reserved { name } => Err(unknown_command(&format!("/{name}"))),
+            Parsed::Reserved { name } => Err(unknown_command(&format!("/{name}"), None)),
             Parsed::Plugin { name, args } => {
                 if !peer.local_native {
                     return Err(private_command());
@@ -557,7 +584,7 @@ impl Shared {
                 (false, self.execute_native(definition, args, params, peer).await?)
             }
             Parsed::Retired { name } => return Err(retired_command(&name)),
-            Parsed::Reserved { name } => return Err(unknown_command(&format!("/{name}"))),
+            Parsed::Reserved { name } => return Err(unknown_command(&format!("/{name}"), None)),
             Parsed::Plugin { name, args } => {
                 if !peer.local_native {
                     return Err(private_command());
@@ -596,7 +623,7 @@ impl Shared {
                     "ego_unavailable",
                     "Enable Reliquary Ego for this profile.",
                 ),
-                _ => unknown_command(&format!("/{}", definition.path)),
+                _ => disabled_command(&format!("/{}", definition.path)),
             });
         }
         let session = match definition.scope {
@@ -658,11 +685,7 @@ impl Shared {
             ));
         }
         let (status, metadata) = commands.get(name).ok_or_else(|| {
-            RpcError::new(
-                4004,
-                "unknown_command",
-                format!("No enabled plugin provides /{name}"),
-            )
+            unknown_command(&format!("/{name}"), None)
         })?;
         let handle: &PythonPlugin = status.handle.as_ref().ok_or_else(|| {
             RpcError::new(

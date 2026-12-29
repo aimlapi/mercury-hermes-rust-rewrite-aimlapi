@@ -272,7 +272,9 @@ impl Display {
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
         let columns = usize::from(width.max(4));
         self.draw_pending(out, columns)?;
-        let bar = self.prefs.statusbar != "off" && !self.context.is_empty();
+        let bar = self.prefs.footer
+            && self.prefs.statusbar != "off"
+            && !self.context.is_empty();
         let bottom = bar && self.prefs.statusbar == "bottom";
         let width = columns.saturating_sub(1);
         let label = self.footer(width);
@@ -540,10 +542,9 @@ impl Editor {
     }
 
     fn tab(&mut self, reverse: bool) {
-        if !self.text.starts_with('/')
-            || self.cursor != self.text.len()
-            || self.text.ends_with(char::is_whitespace)
-        {
+        // Command paths carry their subcommands (`/cron add`), so a trailing
+        // space is a completion position, not a reason to stop completing.
+        if !self.text.starts_with('/') || self.cursor != self.text.len() {
             return;
         }
         if let Some((choices, index)) = &mut self.completion {
@@ -580,6 +581,9 @@ impl Editor {
             KeyCode::Char('p') if self.text.starts_with('/') => self.tab(false),
             KeyCode::Char('p') => self.history(false),
             KeyCode::Char('n') => self.history(true),
+            KeyCode::Char('c') | KeyCode::Char('q') if !self.text.is_empty() => {
+                self.replace(String::new());
+            }
             KeyCode::Char('c') => return Action::Interrupt,
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('d') if self.text.is_empty() => return Action::Quit,
@@ -850,6 +854,77 @@ mod tests {
         let (text, cursor) = editor.viewport(5);
         assert!(UnicodeWidthStr::width(text.as_str()) <= 5);
         assert!(cursor <= 5);
+    }
+
+    #[test]
+    fn control_c_and_control_q_clear_a_draft_before_leaving() {
+        let mut editor = Editor::default();
+        editor.insert("half typed");
+        assert!(matches!(
+            editor.control(KeyCode::Char('c')),
+            Action::Edit
+        ));
+        assert!(editor.text.is_empty());
+        assert!(matches!(
+            editor.control(KeyCode::Char('c')),
+            Action::Interrupt
+        ));
+        editor.insert("half typed");
+        assert!(matches!(
+            editor.control(KeyCode::Char('q')),
+            Action::Edit
+        ));
+        assert!(editor.text.is_empty());
+        assert!(matches!(editor.control(KeyCode::Char('q')), Action::Quit));
+    }
+
+    #[test]
+    fn tab_completes_subcommands_after_a_space() {
+        let mut editor = Editor {
+            commands: vec![
+                "/cron".into(),
+                "/cron add".into(),
+                "/cron list".into(),
+                "/model".into(),
+            ],
+            ..Default::default()
+        };
+        editor.insert("/cron ");
+        editor.tab(false);
+        assert_eq!(editor.text, "/cron add");
+        editor.tab(false);
+        assert_eq!(editor.text, "/cron list");
+        editor.tab(true);
+        assert_eq!(editor.text, "/cron add");
+    }
+
+    #[test]
+    fn tab_still_appends_a_space_after_a_complete_command() {
+        let mut editor = Editor {
+            commands: vec!["/help".into(), "/history".into()],
+            ..Default::default()
+        };
+        editor.insert("/history");
+        editor.tab(false);
+        assert_eq!(editor.text, "/history ");
+    }
+
+    #[test]
+    fn footer_off_hides_the_status_row() {
+        let mut display = Display {
+            context: "default · fixture-model".into(),
+            status: "Ready".into(),
+            ..Default::default()
+        };
+        let mut on = Vec::new();
+        display.draw(&mut on).expect("draws");
+        let on = String::from_utf8_lossy(&on).into_owned();
+        assert!(on.contains("/ commands"), "{on:?}");
+        display.prefs.footer = false;
+        let mut off = Vec::new();
+        display.draw(&mut off).expect("draws");
+        let off = String::from_utf8_lossy(&off).into_owned();
+        assert!(!off.contains("Tab complete"), "{off:?}");
     }
 
     #[test]

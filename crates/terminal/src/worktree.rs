@@ -190,7 +190,7 @@ where
     ensure!(
         output.status.success(),
         "Git audit failed: {}",
-        safe(&String::from_utf8_lossy(&output.stderr))
+        condense(&String::from_utf8_lossy(&output.stderr))
     );
     Ok(output)
 }
@@ -424,6 +424,34 @@ fn safe(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).collect()
 }
 
+/// The single line a failed Git call owes the reader. Git answers some
+/// mistakes with a screenful of usage text; surfacing that as an error buries
+/// the cause and overruns the prompt.
+fn condense(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+        .or_else(|| lines.first())
+        .copied()
+        .unwrap_or("Git did not report a reason");
+    let line = line
+        .strip_prefix("fatal: ")
+        .or_else(|| line.strip_prefix("error: "))
+        .or_else(|| line.strip_prefix("warning: "))
+        .unwrap_or(line);
+    let text = safe(line);
+    if text.chars().count() > 200 {
+        format!("{}…", text.chars().take(199).collect::<String>())
+    } else {
+        text
+    }
+}
+
 fn print_human(value: &Value, pruning: bool) {
     println!("Repository: {}", safe(value["repo"].as_str().unwrap_or("")));
     if pruning {
@@ -458,6 +486,24 @@ fn print_human(value: &Value, pruning: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_failures_report_one_fatal_line_not_the_usage_dump() {
+        let outside = "warning: Not a git repository. Use --no-index to compare two paths outside a working tree\nusage: git diff --no-index [<options>] <path> <path>\n\nDiff output format options\n    -p, --patch           generate patch\n";
+        assert_eq!(
+            condense(outside),
+            "Not a git repository. Use --no-index to compare two paths outside a working tree"
+        );
+        assert_eq!(
+            condense("fatal: not a git repository (or any of the parent directories): .git\n"),
+            "not a git repository (or any of the parent directories): .git"
+        );
+        assert_eq!(condense(""), "Git did not report a reason");
+        let long = format!("fatal: {}", "x".repeat(400));
+        let line = condense(&long);
+        assert!(line.chars().count() <= 200, "{line}");
+        assert!(line.ends_with('…'));
+    }
 
     #[test]
     fn porcelain_nul_parser_preserves_spaces_newlines_and_unicode() {

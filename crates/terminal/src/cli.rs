@@ -176,12 +176,23 @@ fn licenses() -> Result<()> {
     Ok(())
 }
 
+/// The product name every version surface prints.
+pub fn version() -> &'static str {
+    concat!("Mercury CLI ", env!("CARGO_PKG_VERSION"))
+}
+
 pub async fn run() -> Result<()> {
-    if std::env::args_os()
+    match std::env::args_os()
         .nth(1)
-        .is_some_and(|v| v == "--licenses")
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
     {
-        return licenses();
+        Some("--licenses") => return licenses(),
+        Some("--version" | "-V") => {
+            output_line!("{}", version());
+            return Ok(());
+        }
+        _ => {}
     }
     let mut options = Options::parse();
 
@@ -212,7 +223,7 @@ pub async fn run() -> Result<()> {
             return Ok(());
         }
         Some(Action::Version) => {
-            output_line!("Mercury CLI {}", env!("CARGO_PKG_VERSION"));
+            output_line!("{}", version());
             return Ok(());
         }
         _ => {}
@@ -719,7 +730,7 @@ async fn conversation(
 fn handle_line(ui: &mut Ui, busy: &mut bool, line: String) -> Result<bool> {
     use crate::line_input::write;
     match line.trim() {
-        "/session" | "/status" => write(&format!(
+        "/session" => write(&format!(
             "{}\n",
             ui.session
                 .as_deref()
@@ -915,6 +926,12 @@ mod tests {
             panic!("chat expected")
         };
         assert_eq!(prompt, ["hello", "Mercury"]);
+    }
+
+    #[test]
+    fn every_version_surface_names_the_product() {
+        assert!(version().starts_with("Mercury CLI "), "{}", version());
+        assert!(version().ends_with(env!("CARGO_PKG_VERSION")), "{}", version());
     }
 
     #[test]

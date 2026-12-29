@@ -738,6 +738,21 @@ async fn edit_history(
     Ok(())
 }
 
+/// True for `/help` in any case and with or without a trailing command name.
+fn help_requested(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("/help"))
+}
+
+/// Columns the interactive terminal exposes, with a floor that keeps help readable.
+fn terminal_columns() -> usize {
+    crossterm::terminal::size()
+        .map_or(80, |(columns, _)| usize::from(columns))
+        .max(20)
+}
+
 async fn run_slash(
     connection: &Connection,
     session: &mut Option<Session>,
@@ -780,7 +795,7 @@ async fn run_slash(
         *session = Some(open_chat(connection, Some(&sid), backend, true).await?);
         return Ok(());
     }
-    if session.is_none() && command.split_whitespace().next() != Some("/help") {
+    if session.is_none() && !help_requested(command) {
         *session = Some(attach(connection, None, backend).await?);
     }
     let mut params = json!({"command":command});
@@ -788,12 +803,18 @@ async fn run_slash(
         params["session_id"] = json!(chat.id);
     }
     let reply = connection.client.request("slash.exec", params).await?;
-    if command == "/help" {
-        let lines = crate::bridge::catalog(&reply["result"])
-            .into_iter()
-            .map(|row| format!("{:20} {}", row.name, row.description))
-            .collect::<Vec<_>>();
-        emit(backend, Event::Delta(lines.join("\n")));
+    if help_requested(command) {
+        let rows = if command.split_whitespace().count() > 1 {
+            crate::bridge::resolved_help_row(&reply["result"])
+                .into_iter()
+                .collect()
+        } else {
+            crate::bridge::help_rows(&reply["result"])
+        };
+        emit(
+            backend,
+            Event::Delta(crate::bridge::help_text(&rows, terminal_columns())),
+        );
         emit(backend, Event::Done);
         return Ok(());
     }
@@ -1129,6 +1150,21 @@ fn complete(payload: &Value, session: &mut Session, backend: &Backend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_is_recognized_regardless_of_case_and_arguments() {
+        for command in ["/help", "/HELP", "/Help model", "/help   --all"] {
+            assert!(help_requested(command), "{command}");
+        }
+        for command in ["/helper", "/help-me", "/"] {
+            assert!(!help_requested(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn terminal_width_never_drops_below_twenty_columns() {
+        assert!(terminal_columns() >= 20);
+    }
     use crate::bridge;
 
     fn active() -> Session {

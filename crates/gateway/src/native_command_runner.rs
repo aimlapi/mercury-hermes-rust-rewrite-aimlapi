@@ -41,12 +41,82 @@ fn reply(action: Action, args: &str, result: Value) -> Value {
         }
         Action::Approve => "Approval accepted".into(),
         Action::Deny => "Approval denied".into(),
+        Action::Status => status_report(&result),
+        Action::Queue => queue_listing(&result),
+        Action::Compress => compress_result(&result),
         _ => result["output"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| serde_json::to_string_pretty(&result).unwrap_or_default()),
     };
     json!({"type":"exec", "output":output, "result":result})
+}
+
+/// `/status`: the state an operator asks for first, then the facts that make
+/// it meaningful, instead of a bare word or a raw JSON object.
+fn status_report(result: &Value) -> String {
+    let state = if result["status"].as_bool() == Some(true) {
+        "Running"
+    } else {
+        "Idle"
+    };
+    let pending = result["pending"].as_array().map_or(0, Vec::len);
+    let model = match (
+        result["model"].as_str(),
+        result["provider"].as_str().filter(|name| !name.is_empty()),
+    ) {
+        (Some(model), Some(provider)) => format!("{model} ({provider})"),
+        (Some(model), None) => model.to_owned(),
+        _ => "unknown".into(),
+    };
+    let mut lines = vec![
+        format!("Conversation {state}"),
+        format!(
+            "Session {}",
+            result["session_id"].as_str().unwrap_or("unknown")
+        ),
+        format!("Title {}", result["title"].as_str().unwrap_or("untitled")),
+        format!("Model {model}"),
+    ];
+    if pending > 0 {
+        lines.push(format!("Queued {pending}"));
+    }
+    lines.join("\n")
+}
+
+/// `/queue`: one numbered line per queued prompt.
+fn queue_listing(result: &Value) -> String {
+    let pending = result["pending"].as_array().cloned().unwrap_or_default();
+    if pending.is_empty() {
+        return "No prompts are queued.".into();
+    }
+    pending
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let text = item["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("(no text)");
+            format!("{}. {text}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("
+")
+}
+
+/// `/compress` reports what changed instead of serializing its result object.
+fn compress_result(result: &Value) -> String {
+    if result["compressed"].as_bool() == Some(true) {
+        format!(
+            "Compressed {} messages into {}.",
+            result["before_messages"],
+            result["after_messages"]
+        )
+    } else {
+        "Nothing to compact: the conversation is already within its budget.".into()
+    }
 }
 
 fn model_selection(args: &str) -> Result<(&str, Option<&str>), RpcError> {
@@ -175,6 +245,19 @@ impl Shared {
                 .map(str::to_owned)
                 .unwrap_or_else(new_id))
         };
+        if action == Action::Status {
+            let session = session
+                .as_ref()
+                .ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
+            let info = self.info(session);
+            return Ok(reply(
+                action,
+                args,
+                json!({"status":info["running"],"session_id":info["stored_session_id"],
+                    "title":info["title"],"model":info["model"],"provider":info["provider"],
+                    "pending":info["pending"]}),
+            ));
+        }
         let result = match action {
             Action::Help => {
                 return Err(RpcError::unsupported(
@@ -433,5 +516,72 @@ impl Shared {
             }
         };
         Ok(reply(action, args, result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(result: Value) -> String {
+        reply(Action::Status, "", result)["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn status_reports_a_conversation_instead_of_a_bare_state() {
+        let text = output(json!({"status":false,"session_id":"chat-7","title":"Fixture",
+            "model":"fixture-model","provider":"openai-compatible","pending":[]}));
+        assert_eq!(
+            text,
+            "Conversation Idle\nSession chat-7\nTitle Fixture\nModel fixture-model (openai-compatible)"
+        );
+    }
+
+    #[test]
+    fn status_names_the_queue_only_when_something_is_queued() {
+        let text = output(json!({"status":true,"session_id":"chat-7","title":"Fixture",
+            "model":"fixture-model","provider":"","pending":[{"text":"later"}]}));
+        assert!(text.starts_with("Conversation Running\n"), "{text}");
+        assert!(text.ends_with("\nQueued 1"), "{text}");
+        assert!(text.contains("Model fixture-model\n"), "{text}");
+    }
+
+    #[test]
+    fn queue_listing_numbers_pending_prompts_and_says_when_empty() {
+        let empty = reply(Action::Queue, "", json!({"pending":[]}))["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(empty, "No prompts are queued.");
+        let rows = reply(
+            Action::Queue,
+            "",
+            json!({"pending":[{"text":" first "},{"text":""}]}),
+        )["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(rows, "1. first\n2. (no text)");
+    }
+
+    #[test]
+    fn compress_reports_the_change_without_json() {
+        let changed = reply(
+            Action::Compress,
+            "",
+            json!({"compressed":true,"before_messages":12,"after_messages":4}),
+        )["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(changed, "Compressed 12 messages into 4.");
+        let unchanged = reply(Action::Compress, "", json!({"compressed":false}))["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(unchanged.starts_with("Nothing to compact"), "{unchanged}");
     }
 }
