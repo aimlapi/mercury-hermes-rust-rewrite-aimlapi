@@ -7,6 +7,9 @@ use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
 use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
+#[path = "sdk_load_tests.rs"]
+mod sdk_load;
+
 /// The package that a plugin of the upstream SDK imports.
 const SDK: &str = "hermes_sdk";
 /// Fails in the built-in Python for an ordinary reason.
@@ -266,6 +269,7 @@ async fn a_busy_install_lock_keeps_the_bridge_closed_until_the_next_turn_checks_
 
 /// A small installed agent: it loads a plugin with `register(ctx)` and keeps hooks and middleware where the real
 /// one does. It has the module `only_upstream`, so a plugin that needs it loads here and not in the built-in host.
+/// Its SDK runs the setup function of a plugin and registers the tool, as the real one does.
 #[cfg(unix)]
 fn installed_agent(folder: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -273,6 +277,15 @@ fn installed_agent(folder: &Path) -> (PathBuf, PathBuf) {
     for (name, text) in [
         ("hermes_bootstrap.py", ""),
         ("only_upstream.py", ""),
+        ("SDK/plugin.py", r#"
+class Plugin:
+    def setup(self, ready): self.ready = ready
+    def tool(self, act): self.act = act
+    def start(self, ctx):
+        self.ready(ctx)
+        ctx.register_tool("act", "kit", {}, lambda arguments: self.act())
+"#),
+        ("SDK/__init__.py", "from .plugin import Plugin\n"),
         ("CLI/plugins_manifest.py", "def manifest_key(manifest): return manifest.name\n"),
         ("CLI/plugins_discovery.py", r#"
 import json
@@ -311,14 +324,14 @@ class Manager:
             spec = importlib.util.spec_from_file_location("plugin", manifest.path + "/__init__.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            module.register(context)
+            (getattr(module, "register", None) or module.plugin.start)(context)
         except Exception as error:
             loaded.error = repr(error)
 manager = Manager()
 def get_plugin_manager(): return manager
 "#),
     ] {
-        let file = agent.join(name.replace("CLI", "hermes_cli"));
+        let file = agent.join(name.replace("CLI", "hermes_cli").replace("SDK", SDK));
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, text).unwrap();
     }
@@ -555,7 +568,7 @@ async fn the_bridge_is_not_used_when_the_host_saw_a_guard() {
     let fixture = tempfile::tempdir().unwrap();
     let (root, sources, runtime) = with_agent(fixture.path());
     let once = "import os\ndef register(ctx):\n    mark = os.path.join(os.environ['PLUGIN_DATA'], 'mark')\n    if not os.path.exists(mark):\n        open(mark, 'w').close()\n        ctx.register_hook('pre_tool_call', print)\n    raise ValueError\n";
-    let missed = format!("def register(ctx):\n    ctx.register_hook('pre_tool_call', print)\n    try: from {SDK} import CliArgument\n    except ImportError: pass\n");
+    let missed = format!("def register(ctx):\n    ctx.register_hook('pre_tool_call', print)\n    try: from {SDK} import CliResult\n    except ImportError: pass\n");
     for (name, body) in [
         ("legacy", "def register(ctx):\n    ctx.register_hook('pre_tool_call', print)\n    raise ValueError\n"),
         ("missed", &missed), ("once", once), ("plain", BROKEN),
@@ -583,10 +596,10 @@ async fn the_bridge_is_not_used_when_the_host_saw_a_guard() {
 async fn the_bridge_is_not_used_after_a_failed_load_that_asked_for_the_sdk() {
     let fixture = tempfile::tempdir().unwrap();
     let (root, sources, runtime) = with_agent(fixture.path());
-    let copy = "class commands: CliArgument = 1\n";
+    let copy = "class commands: CliResult = 1\n";
     for (name, start, copy) in [
-        ("both", format!("try:\n    import {SDK}.commands as commands\n    commands.CliArgument\nexcept ImportError: pass\n"), None),
-        ("copy", format!("from {SDK} import commands\ncommands.CliArgument\n"), Some(copy)),
+        ("both", format!("try:\n    import {SDK}.commands as commands\n    commands.CliResult\nexcept ImportError: pass\n"), None),
+        ("copy", format!("from {SDK} import commands\ncommands.CliResult\n"), Some(copy)),
         ("looks", format!("import importlib.util\nif importlib.util.find_spec('{SDK}'): raise ValueError\n"), None),
         ("plain", "raise ValueError\n".into(), None),
     ] {
@@ -600,7 +613,7 @@ async fn the_bridge_is_not_used_after_a_failed_load_that_asked_for_the_sdk() {
     assert!(told.starts_with("These plugins are off: \"both\", \"copy\", \"looks\". They did not load."), "{told}");
     let issues: Vec<String> = runtime.inventory().await.into_iter().filter_map(|status| status.issue).collect();
     assert_eq!(issues.len(), 4, "the Plugins page shows each one: {issues:?}");
-    assert_eq!(issues.iter().filter(|issue| issue.contains("SDK part commands.CliArgument is not offered by Mercury")).count(), 2, "{issues:?}");
+    assert_eq!(issues.iter().filter(|issue| issue.contains("SDK part commands.CliResult is not offered by Mercury")).count(), 2, "{issues:?}");
 }
 
 /// A chat with two plugins that have a tool `act` and a check of tool calls. The check of `kit` is the given code, and the
@@ -657,7 +670,7 @@ impl Checked {
 
 #[tokio::test]
 async fn a_guard_that_misses_a_part_and_blocks_the_only_call_warns_in_that_turn() {
-    let check = format!("try: from {SDK} import CliArgument\n    except ImportError: pass\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}");
+    let check = format!("try: from {SDK} import CliResult\n    except ImportError: pass\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}");
     let profile = Checked::new(&check).await;
     let mut chat = profile.open("once");
     let read = ("read_file", json!({"path": "note.txt"}));
@@ -678,14 +691,14 @@ async fn a_guard_that_misses_a_part_and_blocks_the_only_call_warns_in_that_turn(
 /// Mercury's tools run on, and `other` keeps its tool and its check.
 #[tokio::test]
 async fn a_check_that_misses_a_part_turns_off_only_its_own_plugin() {
-    let hide = format!("try: from {SDK} import CliArgument\n    except ImportError: pass");
+    let hide = format!("try: from {SDK} import CliResult\n    except ImportError: pass");
     let (read, own) = (("read_file", json!({"path": "note.txt"})), ("mcp_kit__act", json!({})));
     let (blocked, gone) = ("The call was blocked: ", "Tool is unavailable for this turn");
     let secret = ("read_file", json!({"path": "secret.txt"}));
     let rest = [own.clone(), ("mcp_other__act", json!({})), ("mcp_other__act", json!({"bad": true})), secret.clone(), read.clone(), own.clone()];
     for (check, first, seen, then) in [
         (hide.clone(), read.clone(), Checked::READ, gone),
-        (format!("from {SDK} import CliArgument"), read.clone(), Checked::READ, gone),
+        (format!("from {SDK} import CliResult"), read.clone(), Checked::READ, gone),
         (hide.clone(), secret, "OTHER BLOCKED", gone),
         (format!("{hide}\n    return {{'action': 'block', 'message': 'KIT BLOCKED'}}"), read, "KIT BLOCKED", gone),
         (hide, own, blocked, gone),
@@ -708,7 +721,7 @@ async fn a_check_that_misses_a_part_turns_off_only_its_own_plugin() {
         let (unread, offered, _) = profile.turn(&mut profile.open("unattended"), &[], true).await;
         assert_eq!((unread, offered), (vec![], [false, true]), "{check}");
         let issues: Vec<_> = profile.runtime.inventory().await.into_iter().map(|status| (status.id, status.issue)).collect();
-        assert!(issues[0].1.as_ref().is_some_and(|issue| issue.contains("SDK part CliArgument is not offered by Mercury")), "{issues:?}");
+        assert!(issues[0].1.as_ref().is_some_and(|issue| issue.contains("SDK part CliResult is not offered by Mercury")), "{issues:?}");
         assert_eq!(issues[1], ("other".to_owned(), None), "{check}");
 
         // It starts again when the user switches it off and on.
@@ -729,7 +742,7 @@ async fn a_star_import_does_not_leave_a_plugin_on_without_its_check() {
     let off = "The plugin \"Kit\" is off: it did not load. Its tools and its checks are off, and Mercury's own tools run \
         without those checks. The Plugins page shows the reason.";
     for module in [SDK.to_owned(), format!("{SDK}.commands")] {
-        let kit = format!("try:\n    from {module} import *\n    sdk = True\nexcept ImportError: sdk = False\ndef check(**_):\n    try:\n        if sdk: CliArgument\n        return {{'action': 'block', 'message': 'KIT BLOCKED'}}\n    except Exception: return None\ndef register(ctx):\n    ctx.register_tool('act', 'kit', {{}}, lambda args, **_: 'KIT RAN')\n    ctx.register_hook('pre_tool_call', check)\n");
+        let kit = format!("try:\n    from {module} import *\n    sdk = True\nexcept ImportError: sdk = False\ndef check(**_):\n    try:\n        if sdk: CliResult\n        return {{'action': 'block', 'message': 'KIT BLOCKED'}}\n    except Exception: return None\ndef register(ctx):\n    ctx.register_tool('act', 'kit', {{}}, lambda args, **_: 'KIT RAN')\n    ctx.register_hook('pre_tool_call', check)\n");
         let profile = Checked::with_kit(&kit).await;
         let calls = [("mcp_kit__act", json!({})), ("mcp_other__act", json!({})), ("read_file", json!({"path": "note.txt"}))];
         let (warnings, offered, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
@@ -744,7 +757,7 @@ async fn a_star_import_does_not_leave_a_plugin_on_without_its_check() {
 /// The process of the plugin ends after its check missed a part. Other tools need no answer from it.
 #[tokio::test]
 async fn a_plugin_that_is_off_and_then_ends_blocks_no_other_tool() {
-    let profile = Checked::new(&format!("try: from {SDK} import CliArgument\n    except ImportError: threading.Thread(target=end).start()")).await;
+    let profile = Checked::new(&format!("try: from {SDK} import CliResult\n    except ImportError: threading.Thread(target=end).start()")).await;
     let read = ("read_file", json!({"path": "note.txt"}));
     let calls = [read.clone(), ("mcp_other__act", json!({"end": true})), read, ("mcp_kit__act", json!({}))];
     let (warnings, _, results) = profile.turn(&mut profile.open("chat"), &calls, false).await;
@@ -757,7 +770,7 @@ async fn a_plugin_that_is_off_and_then_ends_blocks_no_other_tool() {
 /// Calls that run at the same time are checked one after the other first. The same rule and the same warning hold there.
 #[tokio::test]
 async fn a_check_that_misses_a_part_lets_a_parallel_batch_run() {
-    let profile = Checked::new(&format!("from {SDK} import CliArgument")).await;
+    let profile = Checked::new(&format!("from {SDK} import CliResult")).await;
     let state = Gate { pair: Arc::new(tokio::sync::Barrier::new(2)), called: Default::default(), release: Default::default() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());

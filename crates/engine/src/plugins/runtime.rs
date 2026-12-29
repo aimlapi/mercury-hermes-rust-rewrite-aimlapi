@@ -113,7 +113,43 @@ struct Registration {
     #[serde(default)]
     unsupported: Vec<String>,
     #[serde(default)]
-    contributions: Vec<PluginContribution>,
+    contributions: Vec<DeclaredContribution>,
+}
+
+#[derive(Clone, Deserialize)]
+struct DeclaredContribution {
+    kind: String,
+    key: String,
+}
+
+impl Registration {
+    fn into_catalog(self) -> (Vec<PluginContribution>, Vec<String>) {
+        let mut unsupported = self.unsupported;
+        let mut known = Vec::new();
+        for entry in self.contributions {
+            match ContributionKind::deserialize(Value::String(entry.kind.clone())) {
+                Ok(kind) => known.push(PluginContribution { kind, key: entry.key }),
+                Err(_) => {
+                    let label = format!("contribution:{}", entry.kind);
+                    if !unsupported.contains(&label) {
+                        unsupported.push(label);
+                    }
+                }
+            }
+        }
+        (known, unsupported)
+    }
+}
+
+#[test]
+fn registration_reports_unrecognized_parts_and_rejects_malformed_kinds() {
+    let parse = |kind: Value| serde_json::from_value::<Registration>(json!({
+        "contributions": [{"kind":kind, "key":"x"}]
+    }));
+    assert!(parse(json!(42)).is_err());
+    let (known, unsupported) = parse(json!("new_kind")).unwrap().into_catalog();
+    assert!(known.is_empty());
+    assert_eq!(unsupported, ["contribution:new_kind"]);
 }
 
 #[derive(Clone)]
@@ -493,11 +529,10 @@ impl PluginRuntime {
                     running.describe().await
                 }.await;
                 match result {
-                    Ok(registration) => {
-                        status.commands = registration.commands;
-                        status.provider = registration.provider;
-                        status.unsupported = registration.unsupported;
-                        status.contributions = registration.contributions;
+                    Ok(mut registration) => {
+                        status.commands = std::mem::take(&mut registration.commands);
+                        status.provider = registration.provider.take();
+                        (status.contributions, status.unsupported) = registration.into_catalog();
                         status.handle = Some(PythonPlugin(slot, None));
                     }
                     Err(error) => status.issue = Some(error.to_string()),

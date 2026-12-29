@@ -1,9 +1,9 @@
 //! `Plugin`: the declaration that an SDK plugin exports. It keeps what the plugin declares and runs none of
 //! it. The unchanged upstream `tools.py` reads each function signature. The checks here are those of the
-//! upstream `plugin.py`.
+//! upstream `plugin.py`. A CLI command and a memory factory are only kept for the list of `reader.rs`, without a check.
 
 use super::parts::{self, Body, Field, Run, field, method, refused_members};
-use super::{GUARD_DECLARED, attribute};
+use super::{GUARD_DECLARED, attribute, full_name};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -42,7 +42,17 @@ fn start<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
     plugin.setattr("_tools", PyDict::new(py))?;
     plugin.setattr("_subscriptions", PyList::empty(py))?;
     plugin.setattr("_setup", py.None())?;
+    for list in ["_commands", "_memory", "_functions"] {
+        plugin.setattr(list, PyList::empty(py))?;
+    }
     Ok(py.None().into_bound(py))
+}
+
+/// Add a declared function to a list of the plugin. `_functions` has each one: such a function is a part of the plugin,
+/// also when the module gives it the name `register`.
+fn keep(arguments: &Bound<'_, PyDict>, list: &str, function: &Bound<'_, PyAny>) -> PyResult<()> {
+    let functions = argument(arguments, "self")?.getattr(list)?;
+    functions.call_method1("append", (function,)).map(drop)
 }
 
 fn tools<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
@@ -83,6 +93,7 @@ fn setup<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
         return refuse("expects one positional context");
     }
     plugin.setattr("_setup", &callback)?;
+    keep(arguments, "_functions", &callback)?;
     Ok(callback)
 }
 
@@ -181,7 +192,34 @@ fn add_tool(options: &Bound<'_, PyDict>, callback: &Bound<'_, PyAny>) -> PyResul
     if tools.contains(&name)? {
         return Err(PyValueError::new_err(format!("Duplicate tool: {name}")));
     }
-    tools.set_item(name, tool)
+    tools.set_item(name, tool)?;
+    // As in the upstream `Plugin.owns`: the check that `availability_check` or a decorator wraps counts too.
+    let check = argument(options, "available")?;
+    if let Some(wrapped) = check.getattr_opt("__wrapped__")? {
+        keep(options, "_functions", &wrapped)?;
+    }
+    keep(options, "_functions", &check)?;
+    keep(options, "_functions", callback)
+}
+
+fn cli_command<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+    let decorator = Decorator {
+        arguments: arguments.clone().unbind(),
+        declare: add_command,
+    };
+    Ok(Bound::new(arguments.py(), decorator)?.into_any())
+}
+
+fn add_command(arguments: &Bound<'_, PyDict>, callback: &Bound<'_, PyAny>) -> PyResult<()> {
+    keep(arguments, "_commands", callback)?;
+    keep(arguments, "_functions", callback)
+}
+
+fn memory<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+    let factory = argument(arguments, "factory")?;
+    keep(arguments, "_memory", &factory)?;
+    keep(arguments, "_functions", &factory)?;
+    Ok(arguments.py().None().into_bound(arguments.py()))
 }
 
 fn on<'py>(arguments: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
@@ -241,16 +279,22 @@ fn subscribe(arguments: &Bound<'_, PyDict>, callback: &Bound<'_, PyAny>) -> PyRe
         hold_stream,
     ))?;
     let subscriptions = argument(arguments, "self")?.getattr("_subscriptions")?;
-    subscriptions
-        .call_method1("append", (subscription,))
-        .map(drop)
+    subscriptions.call_method1("append", (subscription,))?;
+    keep(arguments, "_functions", callback)
+}
+
+/// The result of `Plugin.cli_command`: it takes the handler of the command and gives it back.
+fn command_decorator() -> String {
+    let value = "str | int | float | bool | tuple[str | int | float | bool, ...] | None";
+    let handler = format!("Callable[[CliContext, Mapping[str, {value}]], str | CliResult | None]");
+    format!("Callable[[{handler}], {handler}]")
 }
 
 /// The class `Plugin`. Its other public members are refused.
 pub fn class<'py>(scope: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
     let own = || field("self", "");
     let available = "Callable[[], bool] | Callable[[Services], bool] | None";
-    let methods: [(&str, Vec<Field>, &str, Run); 4] = [
+    let methods: [(&str, Vec<Field>, &str, Run); 5] = [
         ("__init__", vec![own()], "None", start),
         ("setup", vec![own(), field("fn", "_Setup")], "_Setup", setup),
         (
@@ -277,6 +321,12 @@ pub fn class<'py>(scope: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
             "Callable[..., object]",
             on,
         ),
+        (
+            "memory",
+            vec![own(), field("factory", "Callable[[], 'MemoryProvider']")],
+            "None",
+            memory,
+        ),
     ];
     let properties: [(&str, Run); 3] = [
         ("initializer", initializer),
@@ -288,6 +338,25 @@ pub fn class<'py>(scope: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
         let function = method(scope, name, &parameters, result, Body::Run(run))?;
         namespace.set_item(name, function)?;
     }
+    // The types in this signature are names of the module `commands`.
+    let commands = scope.py().import(full_name("commands"))?.dict();
+    let parameters = [
+        own(),
+        field("name", "str"),
+        field("description", "str").or("''"),
+        field("arguments", "tuple[CliArgument, ...]")
+            .or("()")
+            .keyword(),
+    ];
+    let result = command_decorator();
+    let function = method(
+        &commands,
+        "cli_command",
+        &parameters,
+        &result,
+        Body::Run(cli_command),
+    )?;
+    namespace.set_item("cli_command", function)?;
     let property = scope.py().import("builtins")?.getattr("property")?;
     for (name, read) in properties {
         let getter = method(scope, name, &[own()], "object", Body::Run(read))?;

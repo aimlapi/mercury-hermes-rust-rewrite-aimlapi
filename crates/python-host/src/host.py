@@ -16,7 +16,7 @@ import types
 from contextlib import nullcontext, suppress
 from enum import Enum
 from importlib.machinery import EXTENSION_SUFFIXES
-from mercury_plugin_sdk import ToolCheck, asked_for_sdk, check_fault, enter_check, is_action, load_fault, refusal_note
+from mercury_plugin_sdk import ToolCheck, asked_for_sdk, check_fault, enter_check, is_action, load_fault, read_entry, refusal_note
 from mercury_registration_compat import ProviderReplay, RegistrationBoundary
 
 # The protocol owns stdout; anything a plugin prints goes to stderr.
@@ -357,8 +357,10 @@ class PluginHost(RegistrationBoundary):
         self._module = f"hermes_plugins.{module_name}"
         with self._refusal_diagnostics():
             try:
-                self._register = load(plugin_dir, module_name).register
-                call(self._register, (self,), {})
+                self._register, parts = read_entry(load(plugin_dir, module_name))
+                self._unsupported.update(parts)
+                if self._register is not None:
+                    call(self._register, (self,), {})
             except BaseException as exc:
                 provided = self._compat.provided() if self._compat is not None else []
                 raise RuntimeError(failure_note(exc, provided, self._registrar_note(exc))) from exc

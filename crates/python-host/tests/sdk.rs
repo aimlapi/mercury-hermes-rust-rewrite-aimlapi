@@ -4,6 +4,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[path = "sdk/load.rs"]
+mod load;
+
 /// The package that a plugin imports. The Python fixtures name it `SDK`.
 const SDK: &str = "hermes_sdk";
 const PROFILE: &str = "HERMES_HOME";
@@ -12,7 +15,7 @@ const HOOK: &str = "hermes/hook";
 const PIN: &str = "ce0bcaefec7fa86ccf41bdda627aa5f2328a6493";
 
 /// The parts that the host offers under their own module. Each other public name of the pinned SDK is refused.
-const OFFERED: &str = "API_VERSION actions.RequestApproval actions.ToolBlock hooks.Hook hooks.tool \
+const OFFERED: &str = "API_VERSION actions.RequestApproval actions.ToolBlock commands.CliArgument commands.CliContext hooks.Hook hooks.tool \
     ids.ApiRequestId ids.ConversationId ids.SessionId ids.TaskId ids.ToolCallId ids.TurnId \
     invocation.HookContext invocation.ToolCall plugin.Plugin plugin.Subscription \
     projection.Arguments projection.Event projection.Json services.Services \
@@ -267,7 +270,7 @@ fn every_other_part_is_refused_by_name() {
 #[test]
 fn a_refused_part_names_itself_to_the_client() {
     for (code, part) in [
-        ("import SDK.commands.CliArgument", "commands.CliArgument"),
+        ("import SDK.commands.CliResult", "commands.CliResult"),
         ("import SDK\nSDK.BackendInfo", "BackendInfo"),
         (
             "from SDK.providers import ImageGenProvider",
@@ -278,14 +281,14 @@ fn a_refused_part_names_itself_to_the_client() {
             "providers.MemoryProvider",
         ),
         (
-            "import SDK.commands\nSDK.commands.CliArgument",
-            "commands.CliArgument",
+            "import SDK.commands\nSDK.commands.CliResult",
+            "commands.CliResult",
         ),
         (
-            "import SDK\nSDK.commands.CliArgument",
-            "commands.CliArgument",
+            "import SDK\nSDK.commands.CliResult",
+            "commands.CliResult",
         ),
-        ("from SDK import CliArgument", "CliArgument"),
+        ("from SDK import CliResult", "CliResult"),
         (
             "from SDK import Plugin\nPlugin().command('x')",
             "plugin.Plugin.command",
@@ -319,13 +322,13 @@ fn a_plugin_can_test_for_a_part() {
 from SDK import Plugin
 from SDK.hooks import tool
 try:
-    from SDK import CliArgument
+    from SDK import CliResult
 except ImportError as error:
     fallback = type(error).__name__
 import SDK
 from SDK import commands
 answer([fallback, hasattr(Plugin(), 'command'), hasattr(tool, 'finished'), hasattr(tool, 'before_call'),
-        hasattr(SDK, 'BackendInfo'), getattr(SDK, 'BackendInfo', None), getattr(commands, 'CliArgument', 7), SDK.API_VERSION])
+        hasattr(SDK, 'BackendInfo'), getattr(SDK, 'BackendInfo', None), getattr(commands, 'CliResult', 7), SDK.API_VERSION])
 ",
         &[],
     );
@@ -492,7 +495,7 @@ fn a_plugin_cannot_send_its_own_text_as_a_refusal() {
     let raise = "
 from SDK import Plugin
 try:
-    from SDK import CliArgument
+    from SDK import CliResult
 except ImportError as error:
     Name = type(error)
 try:
@@ -529,8 +532,8 @@ fn a_plugin_that_misses_a_part_while_it_loads_does_not_load() {
     let unnamed = "This plugin asked for a part of the plugin SDK that Mercury does not offer";
     for (attempt, reason) in [
         (
-            "from SDK import CliArgument",
-            "SDK part CliArgument is not offered by Mercury",
+            "from SDK import CliResult",
+            "SDK part CliResult is not offered by Mercury",
         ),
         (
             "import SDK; hasattr(SDK, 'BackendInfo')",
@@ -644,7 +647,7 @@ def ask():
     global asked
     if not asked:
         hasattr(SDK, 'default_platforms')
-        try: from SDK import CliArgument
+        try: from SDK import CliResult
         except ImportError: asked = True
 def thread():
     started = threading.Thread(target=ask)
@@ -670,7 +673,7 @@ ASKS_AFTER = 'ask after' in {tool:?}
 
 /// Why the host refuses each request of a plugin whose check asked for a missing part.
 const OFF: &str = "RuntimeError: The plugin \"fixture\" is off, because its check of tool calls asked for a part that it \
-    did not get. SDK part CliArgument is not offered by Mercury. To start the plugin again, disable and enable it on the \
+    did not get. SDK part CliResult is not offered by Mercury. To start the plugin again, disable and enable it on the \
     Plugins page, or restart Mercury.";
 
 /// The check can remember the answer. So from the first miss in a check on, the plugin is off: the host refuses each
@@ -693,7 +696,7 @@ fn a_plugin_is_off_from_the_first_part_that_its_check_misses() {
     ];
     for guard in [
         "def guard(**_): ask()",
-        "def guard(**_): from SDK import CliArgument",
+        "def guard(**_): from SDK import CliResult",
         "def guard(**_): thread()",
         "def guard(**_): pool.submit(ask).result()",
         "async def guard(**_): ask()",
@@ -714,7 +717,7 @@ fn a_block_counts_also_when_the_check_missed_a_part() {
     let check = request(1, HOOK, json!({"name": "pre_tool_call"}));
     let block = "{'action': 'block', 'message': 'no'}";
     let second =
-        "def second(**_): from SDK import CliArgument\nfirst = register\ndef register(ctx):\n";
+        "def second(**_): from SDK import CliResult\nfirst = register\ndef register(ctx):\n";
     let hook = "ctx.register_hook('pre_tool_call', second)";
     for (guard, rest, blocks) in [
         (format!("def guard(**_):\n    ask()\n    return {block}"), String::new(), true),
@@ -740,7 +743,7 @@ fn a_block_counts_also_when_the_check_missed_a_part() {
         assert_eq!(blocked, blocks, "{guard}\n{rest}: {}", replies[0]);
         assert_eq!(replies[0]["error"].is_null(), blocks, "{guard}: {}", replies[0]);
         if blocks {
-            assert!(replies[0]["result"]["guard_off"].as_str().unwrap().contains("CliArgument"));
+            assert!(replies[0]["result"]["guard_off"].as_str().unwrap().contains("CliResult"));
         }
         assert_eq!(replies[1]["error"]["message"], OFF, "{guard}: {}", replies[1]);
     }
@@ -793,7 +796,7 @@ missing = [f'{short}.{name}' for short, names in modules.items() for name in nam
 import SDK
 from SDK import commands, hooks
 answer([missing, [name for name in modules if name and name not in dir(SDK)], '__name__' in dir(commands), 'nothing' in dir(SDK),
-        commands.__dir__() == dir(commands), 'command' in dir(SDK.Plugin), 'finished' in dir(hooks.tool), 'CliArgument' in vars(commands)])
+        commands.__dir__() == dir(commands), 'command' in dir(SDK.Plugin), 'finished' in dir(hooks.tool), 'CliResult' in vars(commands)])
 ",
         &[&repository("crates/python-host/src/sdk/surface.json")],
     );
@@ -833,7 +836,7 @@ fn a_failed_load_that_saw_a_guard_says_so() {
     let guard = "    ctx.register_hook('pre_tool_call', lambda **_: None)\n";
     let declared = "from SDK import Plugin\nfrom SDK.hooks import tool\nkit = Plugin()\n";
     let not_run = "This plugin uses the plugin SDK. Mercury can import the SDK, but it does not run SDK plugins yet.";
-    let missed = "SDK part CliArgument is not offered by Mercury";
+    let missed = "SDK part CliResult is not offered by Mercury";
     let failed = "Plugin activation failed: ValueError";
     for (code, saw, reason) in [
         (
@@ -855,13 +858,13 @@ fn a_failed_load_that_saw_a_guard_says_so() {
             failed,
         ),
         (
-            format!("def register(ctx):\n{guard}    from SDK import CliArgument"),
+            format!("def register(ctx):\n{guard}    from SDK import CliResult"),
             true,
             missed,
         ),
         (
             format!(
-                "def register(ctx):\n{guard}    try: from SDK import CliArgument\n    except ImportError: pass"
+                "def register(ctx):\n{guard}    try: from SDK import CliResult\n    except ImportError: pass"
             ),
             true,
             missed,
@@ -878,11 +881,6 @@ fn a_failed_load_that_saw_a_guard_says_so() {
             format!(
                 "{declared}try: kit.on(tool.before_call)(print)\nexcept (TypeError, ValueError): pass\ndef register(ctx): pass"
             ),
-            true,
-            not_run,
-        ),
-        (
-            PLUGIN.replace("plugin.on(tool.before_call)", "staticmethod"),
             true,
             not_run,
         ),

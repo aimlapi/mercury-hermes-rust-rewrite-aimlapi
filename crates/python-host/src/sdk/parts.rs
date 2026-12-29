@@ -15,6 +15,7 @@ use std::ffi::CString;
 pub const OFFERED: &[(&str, &[&str])] = &[
     ("", &["API_VERSION"]),
     ("actions", &["RequestApproval", "ToolBlock"]),
+    ("commands", &["CliArgument", "CliContext"]),
     ("hooks", &["Hook", "tool"]),
     (
         "ids",
@@ -71,6 +72,8 @@ const VALUES: &[(&str, &str, &str)] = &[
 enum Initial {
     Required,
     Value(&'static str),
+    /// A default value that is a function. It refuses the part, because nothing works behind it yet.
+    Function(&'static str, &'static str),
     /// A default function that refuses: the name of the upstream function, and the part that it makes.
     Refused(&'static str, &'static str),
 }
@@ -128,6 +131,10 @@ impl Field {
         match self.initial {
             Initial::Required => {}
             Initial::Value(text) => options.set_item("default", evaluate(text, scope)?)?,
+            Initial::Function(name, part) => {
+                let body = Body::Refused(part_name(module, part));
+                options.set_item("default", method(scope, name, &[], "object", body)?)?;
+            }
             Initial::Refused(name, part) => {
                 let body = Body::Refused(part_name(module, part));
                 options.set_item("default_factory", method(scope, name, &[], "object", body)?)?;
@@ -237,6 +244,43 @@ const RECORDS: &[Record] = &[
         &[
             field("message", "str | None").or("None"),
             field("rule_key", "str | None").or("None"),
+        ],
+    ),
+    // Upstream checks the values of an argument. That comes with the item that runs a command.
+    record(
+        "commands",
+        "CliArgument",
+        &[
+            field("name", "str"),
+            field("help", "str").or("''"),
+            field("flag", "bool").or("False"),
+            field("kind", "type[str] | type[int] | type[float]").or("str"),
+            field("choices", "tuple[str | int | float | bool, ...]").or("()"),
+            field(
+                "default",
+                "str | int | float | bool | tuple[str | int | float | bool, ...] | None",
+            )
+            .or("None"),
+            field("optional", "bool").or("False"),
+            field("repeat", "bool").or("False"),
+            field("negatable", "bool").or("False"),
+        ],
+    ),
+    record(
+        "commands",
+        "CliContext",
+        &[
+            field("plugin_id", "str"),
+            field("services", "Services"),
+            field("ui", "CliUI | None").or("None").keyword(),
+            Field {
+                initial: Initial::Function("_print_line", "CliContext.echo"),
+                ..hidden("_echo", "Callable[[str], object]")
+            },
+            Field {
+                initial: Initial::Function("_never_interrupted", "CliContext.wait"),
+                ..hidden("_wait", "Callable[[float | None], object]")
+            },
         ],
     ),
     record(
@@ -364,6 +408,7 @@ fn library(py: Python<'_>) -> PyResult<&Bound<'_, PyDict>> {
         let names = PyDict::new(py);
         for (module, name) in [
             ("collections.abc", "Callable"),
+            ("collections.abc", "Mapping"),
             ("pathlib", "Path"),
             ("typing", "Generic"),
             ("typing", "Literal"),
