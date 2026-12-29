@@ -112,8 +112,21 @@ struct Registration {
     provider: Option<String>,
     #[serde(default)]
     unsupported: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_contributions")]
     contributions: Vec<PluginContribution>,
+}
+
+/// The contributions of the kinds that this engine knows. The host can name a new kind, and the plugin stays on without it.
+fn known_contributions<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Vec<PluginContribution>, D::Error> {
+    #[derive(Deserialize)]
+    struct Named {
+        kind: Value,
+        key: String,
+    }
+    let named = Vec::<Named>::deserialize(source)?;
+    Ok(named.into_iter().filter_map(|entry| {
+        Some(PluginContribution { kind: ContributionKind::deserialize(entry.kind).ok()?, key: entry.key })
+    }).collect())
 }
 
 #[derive(Clone)]

@@ -485,5 +485,6 @@
   {"path": "crates/python-host/tests/sdk.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/python-host/tests/sdk.rs", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"},
   {"path": "crates/python-host/tests/sdk.rs", "literal": "hermes/hook", "count": 1, "reason": "Methods of the plugin host protocol", "remove_when": "The plugin host protocol gets other names"},
+  {"path": "crates/engine/assets/python_plugin_bridge.py", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"},
   {"path": "crates/engine/src/plugins/refusal_tests.rs", "literal": "hermes_sdk", "count": 1, "reason": "Upstream plugin SDK names that plugins import", "remove_when": "Upstream Python plugins stop using this SDK"}
 ]

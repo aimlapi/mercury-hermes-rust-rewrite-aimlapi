@@ -8,8 +8,11 @@
 
 mod parts;
 mod plugin;
+mod reader;
 
-use pyo3::exceptions::{PyAttributeError, PyImportError, PyModuleNotFoundError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyException, PyImportError, PyModuleNotFoundError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySet, PyTuple};
@@ -150,6 +153,8 @@ fn is_action(answer: &Bound<'_, PyAny>) -> PyResult<bool> {
 // an `AttributeError`, so that a plugin can use `hasattr` and a default.
 create_exception!(mercury_plugin_sdk, RefusedName, PyImportError);
 create_exception!(mercury_plugin_sdk, RefusedMember, PyAttributeError);
+// The module declares an SDK plugin with no part that Mercury can list.
+create_exception!(mercury_plugin_sdk, NotRun, PyException);
 
 /// The error for a part that Mercury does not offer.
 fn refusal<E: PyTypeInfo>(py: Python<'_>, part: &str) -> PyErr {
@@ -161,19 +166,6 @@ fn split(part: &str) -> (&str, &str) {
     part.rsplit_once('.').unwrap_or(("", part))
 }
 
-/// Whether a module that declares an SDK plugin failed because it has no `register` function.
-fn lacks_register(error: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if !error
-        .get_type()
-        .is(PyAttributeError::type_object(error.py()))
-        || !error.getattr("name")?.eq("register")?
-    {
-        return Ok(false);
-    }
-    let declared = error.getattr("obj")?.getattr("plugin")?;
-    declared.is_instance(&attribute(error.py(), "plugin", "Plugin")?)
-}
-
 /// The host's own sentence when an activation stopped at the SDK, or `None`. It relays no text of the plugin.
 #[pyfunction]
 fn refusal_note(error: &Bound<'_, PyAny>) -> Option<String> {
@@ -181,9 +173,7 @@ fn refusal_note(error: &Bound<'_, PyAny>) -> Option<String> {
     if kind.is(RefusedName::type_object(py)) || kind.is(RefusedMember::type_object(py)) {
         return missed().last.clone();
     }
-    lacks_register(error)
-        .unwrap_or(false)
-        .then(|| NOT_RUN.into())
+    kind.is(NotRun::type_object(py)).then(|| NOT_RUN.into())
 }
 
 /// The public names of the pinned SDK, by module. The package itself has an empty name.
@@ -330,6 +320,19 @@ impl Loader {
     }
 }
 
+/// Upstream takes this class from its agent when a plugin asks for it. Mercury has its own class in that place, in a
+/// host with a profile. Without a profile the name is refused, as each other name of this kind.
+const MEMORY_PROVIDER: &str = "late agent.memory_provider.MemoryProvider";
+
+fn memory_provider(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>> {
+    let modules = py.import("sys")?.getattr("modules")?;
+    let agent = modules.call_method1("get", ("agent.memory_provider",))?;
+    if agent.is_none() {
+        return Ok(None);
+    }
+    agent.getattr("MemoryProvider").map(Some)
+}
+
 /// The `__getattr__` of an SDK module: a name that the module does not hold.
 #[pyclass(frozen)]
 struct Missing {
@@ -342,6 +345,11 @@ impl Missing {
         let (modules, module) = (surface(py)?, self.module.as_str());
         if module.is_empty() && modules.get(name).is_some() {
             return Ok(py.import(full_name(name))?.into_any());
+        }
+        if modules[module][name] == MEMORY_PROVIDER
+            && let Some(class) = memory_provider(py)?
+        {
+            return Ok(class);
         }
         if modules[module].get(name).is_some() {
             return Err(refusal::<RefusedMember>(py, &part_name(module, name)));
@@ -393,6 +401,7 @@ pub fn install(py: Python<'_>) -> PyResult<()> {
     module.add_class::<ToolCheck>()?;
     module.add_function(wrap_pyfunction!(is_action, &module)?)?;
     module.add_function(wrap_pyfunction!(refusal_note, &module)?)?;
+    module.add_function(wrap_pyfunction!(reader::read_entry, &module)?)?;
     // A worker process sends these errors to the plugin's process by name.
     module.add("RefusedName", py.get_type::<RefusedName>())?;
     module.add("RefusedMember", py.get_type::<RefusedMember>())?;

@@ -230,7 +230,7 @@ Caution: a legacy guard plugin that runs through the bridge today will stop. Thi
 
 | Part | Item | Host | Desktop/dashboard | State |
 |---|---|---|---|---|
-| Load an unchanged SDK plugin | B2b, C1 | imports only | not started | B2b supplies the imports, C1 is open |
+| Load an unchanged SDK plugin | B2b, C1 | partly: a plugin that declares only tools, CLI commands or a memory factory loads, and none of them runs. A plugin with a hook, middleware or another part stays off | shows the list | C2 runs tools, F1 runs guards |
 | Tool, setup, cleanup, cancellation | C2 | not started | not started | open |
 | Guard (`tool.before_call`) | F1 | not started | not started | open |
 | Disable the affected plugin’s tools when its guard cannot load | C4 | bridge refusal and chat warning | not started | legacy host follow-up open |
@@ -341,8 +341,8 @@ Each owner is open, unless the card shows a claim.
   - The bridge serves no tool of an SDK plugin and does not run its `setup`.
   - A memory package runs no `setup` and shows `sdk:memory`.
   - A module with its own `register` uses it.
-  - A new contribution name does not fail the full read. Today an unknown kind does (`eng/plugins/runtime.rs:269`, `:706`).
-- **Open:** the bridge must identify an SDK plugin before `_load_plugin`, which runs `setup` (`nous:hermes_cli/plugin_sdk/runtime.py:157-164`). An import for that check must not run module code two times.
+  - A new contribution name does not fail the full read.
+- **Bridge:** it reads the plugin's files before `_load_plugin`, which runs `setup` (`nous:hermes_cli/plugin_sdk/runtime.py:157-164`). No module code runs for that check.
 
 ### C2. Tools and setup
 
