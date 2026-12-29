@@ -208,7 +208,9 @@ fn unknown_command(path: &str, suggestion: Option<String>) -> RpcError {
     RpcError::new(
         4004,
         "unknown_command",
-        format!("Nothing was sent: {path} is not a command.{hint} Type /help for the command list."),
+        format!(
+            "Nothing was sent: {path} is not a command.{hint} Type /help for the command list."
+        ),
     )
 }
 

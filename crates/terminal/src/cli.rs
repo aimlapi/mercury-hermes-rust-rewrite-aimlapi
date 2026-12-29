@@ -931,7 +931,11 @@ mod tests {
     #[test]
     fn every_version_surface_names_the_product() {
         assert!(version().starts_with("Mercury CLI "), "{}", version());
-        assert!(version().ends_with(env!("CARGO_PKG_VERSION")), "{}", version());
+        assert!(
+            version().ends_with(env!("CARGO_PKG_VERSION")),
+            "{}",
+            version()
+        );
     }
 
     #[test]

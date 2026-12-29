@@ -272,9 +272,7 @@ impl Display {
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
         let columns = usize::from(width.max(4));
         self.draw_pending(out, columns)?;
-        let bar = self.prefs.footer
-            && self.prefs.statusbar != "off"
-            && !self.context.is_empty();
+        let bar = self.prefs.footer && self.prefs.statusbar != "off" && !self.context.is_empty();
         let bottom = bar && self.prefs.statusbar == "bottom";
         let width = columns.saturating_sub(1);
         let label = self.footer(width);
@@ -860,20 +858,14 @@ mod tests {
     fn control_c_and_control_q_clear_a_draft_before_leaving() {
         let mut editor = Editor::default();
         editor.insert("half typed");
-        assert!(matches!(
-            editor.control(KeyCode::Char('c')),
-            Action::Edit
-        ));
+        assert!(matches!(editor.control(KeyCode::Char('c')), Action::Edit));
         assert!(editor.text.is_empty());
         assert!(matches!(
             editor.control(KeyCode::Char('c')),
             Action::Interrupt
         ));
         editor.insert("half typed");
-        assert!(matches!(
-            editor.control(KeyCode::Char('q')),
-            Action::Edit
-        ));
+        assert!(matches!(editor.control(KeyCode::Char('q')), Action::Edit));
         assert!(editor.text.is_empty());
         assert!(matches!(editor.control(KeyCode::Char('q')), Action::Quit));
     }

@@ -1,7 +1,7 @@
 //! Keep terminal drawing independent of gateway I/O.
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -297,7 +297,11 @@ pub fn help_text(rows: &[HelpRow], width: usize) -> String {
     let widest = rows.iter().map(|row| row.usage.width()).max().unwrap_or(0);
     // A single `/help <command>` row keeps its full usage; a full list caps the
     // usage column so descriptions still fit.
-    let column = if rows.len() == 1 { widest } else { widest.min(34) };
+    let column = if rows.len() == 1 {
+        widest
+    } else {
+        widest.min(34)
+    };
     let inline = width >= column + 20;
     let mut lines = Vec::new();
     for row in rows {
@@ -459,7 +463,12 @@ fn help_rows_carry_usage_and_strip_control_characters() {
         .find(|row| row.usage.starts_with("/model"))
         .unwrap();
     assert_eq!(model.usage, "/model [model] [--provider <provider>]");
-    assert_eq!(rows.iter().filter(|row| row.usage == "/model [model] [--provider <provider>]").count(), 1);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.usage == "/model [model] [--provider <provider>]")
+            .count(),
+        1
+    );
     // Terminal-only commands stay listed even though the gateway never sees them.
     assert!(rows.iter().any(|row| row.usage == "/redraw"));
     assert!(rows.iter().any(|row| row.usage == "/footer"));
@@ -479,7 +488,10 @@ fn help_rows_carry_usage_and_strip_control_characters() {
 #[test]
 fn wrapping_never_splits_a_word_that_fits_a_line() {
     let lines = wrap_words("alpha beta gamma delta", 11);
-    assert_eq!(lines, vec!["alpha beta".to_owned(), "gamma delta".to_owned()]);
+    assert_eq!(
+        lines,
+        vec!["alpha beta".to_owned(), "gamma delta".to_owned()]
+    );
     let long = wrap_words("abcdefghijk", 5);
     assert_eq!(
         long,

@@ -102,8 +102,7 @@ fn queue_listing(result: &Value) -> String {
             format!("{}. {text}", index + 1)
         })
         .collect::<Vec<_>>()
-        .join("
-")
+        .join("\n")
 }
 
 /// `/compress` reports what changed instead of serializing its result object.
@@ -111,8 +110,7 @@ fn compress_result(result: &Value) -> String {
     if result["compressed"].as_bool() == Some(true) {
         format!(
             "Compressed {} messages into {}.",
-            result["before_messages"],
-            result["after_messages"]
+            result["before_messages"], result["after_messages"]
         )
     } else {
         "Nothing to compact: the conversation is already within its budget.".into()
