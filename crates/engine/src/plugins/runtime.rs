@@ -112,21 +112,44 @@ struct Registration {
     provider: Option<String>,
     #[serde(default)]
     unsupported: Vec<String>,
-    #[serde(default, deserialize_with = "known_contributions")]
-    contributions: Vec<PluginContribution>,
+    #[serde(default)]
+    contributions: Vec<DeclaredContribution>,
 }
 
-/// The contributions of the kinds that this engine knows. The host can name a new kind, and the plugin stays on without it.
-fn known_contributions<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Vec<PluginContribution>, D::Error> {
-    #[derive(Deserialize)]
-    struct Named {
-        kind: Value,
-        key: String,
+#[derive(Clone, Deserialize)]
+struct DeclaredContribution {
+    kind: String,
+    key: String,
+}
+
+impl Registration {
+    fn into_catalog(self) -> (Vec<PluginContribution>, Vec<String>) {
+        let mut unsupported = self.unsupported;
+        let mut known = Vec::new();
+        for entry in self.contributions {
+            match ContributionKind::deserialize(Value::String(entry.kind.clone())) {
+                Ok(kind) => known.push(PluginContribution { kind, key: entry.key }),
+                Err(_) => {
+                    let label = format!("contribution:{}", entry.kind);
+                    if !unsupported.contains(&label) {
+                        unsupported.push(label);
+                    }
+                }
+            }
+        }
+        (known, unsupported)
     }
-    let named = Vec::<Named>::deserialize(source)?;
-    Ok(named.into_iter().filter_map(|entry| {
-        Some(PluginContribution { kind: ContributionKind::deserialize(entry.kind).ok()?, key: entry.key })
-    }).collect())
+}
+
+#[test]
+fn registration_reports_unrecognized_parts_and_rejects_malformed_kinds() {
+    let parse = |kind: Value| serde_json::from_value::<Registration>(json!({
+        "contributions": [{"kind":kind, "key":"x"}]
+    }));
+    assert!(parse(json!(42)).is_err());
+    let (known, unsupported) = parse(json!("new_kind")).unwrap().into_catalog();
+    assert!(known.is_empty());
+    assert_eq!(unsupported, ["contribution:new_kind"]);
 }
 
 #[derive(Clone)]
@@ -506,11 +529,10 @@ impl PluginRuntime {
                     running.describe().await
                 }.await;
                 match result {
-                    Ok(registration) => {
-                        status.commands = registration.commands;
-                        status.provider = registration.provider;
-                        status.unsupported = registration.unsupported;
-                        status.contributions = registration.contributions;
+                    Ok(mut registration) => {
+                        status.commands = std::mem::take(&mut registration.commands);
+                        status.provider = registration.provider.take();
+                        (status.contributions, status.unsupported) = registration.into_catalog();
                         status.handle = Some(PythonPlugin(slot, None));
                     }
                     Err(error) => status.issue = Some(error.to_string()),

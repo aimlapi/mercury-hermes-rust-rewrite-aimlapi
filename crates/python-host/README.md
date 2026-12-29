@@ -118,7 +118,7 @@ The temporary [registration compatibility unit](src/registration_compat.py) owns
 
 ## Contribution lifecycle
 
-The engine leaves out a contribution of a kind that it does not know, and the rest of the plugin stays.
+The engine lists unrecognized contribution kinds as unsupported in plugin status. Recognized contributions stay active.
 
 `register_platform` records the contribution for discovery and reload. It never starts a native adapter. The [messaging contract](../gateway/ADAPTER_CONTRACT.md#package-migration-and-labs) separates catalog migration for Feishu/Lark, Weixin and QQ Bot from unsupported Labs integrations and live transport qualification.
 

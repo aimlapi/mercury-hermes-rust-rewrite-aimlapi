@@ -60,8 +60,13 @@ async fn an_unknown_contribution_kind_leaves_the_plugin_on() {
         install(&root, &sources, name, name, "", &(kind + register), false);
     }
     let known = PluginContribution { kind: ContributionKind::Tool, key: "act".into() };
-    let found: Vec<_> = runtime.inventory().await.into_iter().map(|status| (status.id, status.issue, status.contributions)).collect();
-    assert_eq!(found, ["early", "later"].map(|name| (name.to_owned(), None, vec![known.clone()])));
+    for _ in 0..2 {
+        let found: Vec<_> = runtime.inventory().await.into_iter()
+            .map(|status| (status.id, status.issue, status.contributions, status.unsupported)).collect();
+        assert_eq!(found, ["early", "later"].map(|name| {
+            (name.to_owned(), None, vec![known.clone()], vec!["contribution:brand_new".to_owned()])
+        }));
+    }
     let (live, ..) = runtime.tool_connections().await;
     for name in ["early", "later"] {
         assert!(live.iter().any(|server| server.contains(&format!("mcp_{name}__act"))), "{name}");
